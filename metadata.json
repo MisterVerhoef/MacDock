@@ -1,0 +1,6 @@
+{
+  "name": "MacDock — Windows Taskbar Vervanger",
+  "description": "Een zwevende macOS-stijl Dock en Windows 11 taakbalk-vervanger met slepen-en-neerzetten, volgorde aanpassen, actieve-app indicatoren, instellingen en WinUI 3 export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
