@@ -99,6 +99,7 @@ dirs = "5.0"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
+    "Foundation_Numerics",
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
     "Win32_Graphics_Direct2D_Common",
@@ -136,10 +137,17 @@ panic = "unwind"
       content: `fn main() {
     println!("cargo:rerun-if-changed=assets/app.manifest");
 
-    #[cfg(target_env = "msvc")]
-    {
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg-bins=/MANIFESTINPUT:assets/app.manifest");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            let manifest_path = std::path::Path::new(&manifest_dir)
+                .join("assets")
+                .join("app.manifest");
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!(
+                "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+                manifest_path.display()
+            );
+        }
     }
 }
 `,
@@ -898,7 +906,7 @@ use std::time::Instant;
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
@@ -914,7 +922,7 @@ use windows::Win32::Graphics::DirectComposition::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -1235,12 +1243,11 @@ unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
                 radiusY: icon_sz * 0.24,
             };
             ctx.FillRoundedRectangle(&tile_rr, &tile_brush);
-            let _ = D2D_POINT_2F { x: 0.0, y: 0.0 };
         }
     }
 
     ctx.EndDraw(None, None)?;
-    state.swap_chain.Present(1, 0).ok()?;
+    state.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
     state.dcomp_device.Commit()?;
     Ok(())
 }

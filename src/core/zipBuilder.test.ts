@@ -288,10 +288,17 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
 
   const cargoToml = rustFiles.find((f) => f.path === 'Cargo.toml')!.content;
   assert.ok(
-    cargoToml.includes('Win32_Graphics_Direct2D') &&
+    cargoToml.includes('"Foundation_Numerics"') &&
+      cargoToml.includes('Win32_Graphics_Direct2D') &&
       cargoToml.includes('Win32_Graphics_DirectComposition') &&
       cargoToml.includes('panic = "unwind"'),
-    'Cargo.toml must enable Direct2D/DirectComposition and unwind panic safety for taskbar restoration',
+    'Cargo.toml must enable Foundation_Numerics, Direct2D/DirectComposition, and unwind panic safety',
+  );
+
+  const buildRs = rustFiles.find((f) => f.path === 'build.rs')!.content;
+  assert.ok(
+    buildRs.includes('CARGO_MANIFEST_DIR') && buildRs.includes('CARGO_CFG_TARGET_ENV'),
+    'build.rs must resolve app.manifest via CARGO_MANIFEST_DIR for MSVC linker safety',
   );
 
   const d2dDock = rustFiles.find((f) => f.path === 'src/render/d2d_dock.rs')!.content;
@@ -299,9 +306,11 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     d2dDock.includes('DCompositionCreateDevice') &&
       d2dDock.includes('D2D1CreateFactory') &&
       d2dDock.includes('WS_EX_NOREDIRECTIONBITMAP') &&
+      d2dDock.includes('DXGI_PRESENT(0)') &&
+      !d2dDock.includes('Present(1, 0)') &&
       d2dDock.includes('is_windows_shell_overlay_active') &&
       d2dDock.includes('KillTimer'),
-    'd2d_dock.rs must use Direct2D + DirectComposition, shell-overlay ducking, and idle timer cleanup',
+    'd2d_dock.rs must use Direct2D + DirectComposition, DXGI_PRESENT(0), shell-overlay ducking, and idle timer cleanup',
   );
 
   const workflow = rustFiles.find((f) => f.path === '.github/workflows/build-windows.yml')!.content;
