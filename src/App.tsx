@@ -552,7 +552,9 @@ export default function App() {
       {/* Desktop Shortcuts (left column, draggable straight to Dock) */}
       <main
         aria-label="Windows 11 Bureaublad"
-        className="fixed inset-0 pt-12 pb-28 px-5 pointer-events-none"
+        className={`fixed inset-0 pt-12 pb-28 pointer-events-none transition-[padding] duration-200 ${
+          settings.placement === 'Left' ? 'pl-28 pr-5' : 'px-5'
+        }`}
       >
         <div className="w-24 flex flex-col gap-3 pointer-events-auto">
           {desktopShortcuts.map((entry) => (

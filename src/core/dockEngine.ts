@@ -256,6 +256,68 @@ export function calculateMagnificationScale(
   return Number((1 + maxBoost * factor).toFixed(4));
 }
 
+export const AUTO_HIDE_DURATION_MIN_MS = 120;
+export const AUTO_HIDE_DURATION_MAX_MS = 700;
+export const AUTO_HIDE_DURATION_DEFAULT_MS = 320;
+export const AUTO_HIDE_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+export interface AutoHideTransitionSpec {
+  durationMs: number;
+  opacityDurationMs: number;
+  easing: string;
+  speedLabel: string;
+  cssTransition: string;
+}
+
+export function resolveAutoHideTransition(
+  durationMs: number,
+  reducedMotion: boolean,
+): AutoHideTransitionSpec {
+  if (reducedMotion) {
+    return {
+      durationMs: 0,
+      opacityDurationMs: 0,
+      easing: 'linear',
+      speedLabel: 'Direct',
+      cssTransition: 'none',
+    };
+  }
+
+  const clamped = Math.round(
+    clampNumber(
+      durationMs,
+      AUTO_HIDE_DURATION_MIN_MS,
+      AUTO_HIDE_DURATION_MAX_MS,
+      AUTO_HIDE_DURATION_DEFAULT_MS,
+    ),
+  );
+  const opacityDurationMs = Math.max(90, Math.round(clamped * 0.85));
+  const speedLabel = clamped <= 200 ? 'Snel' : clamped <= 420 ? 'Vloeiend' : 'Rustig';
+
+  return {
+    durationMs: clamped,
+    opacityDurationMs,
+    easing: AUTO_HIDE_EASING,
+    speedLabel,
+    cssTransition: `transform ${clamped}ms ${AUTO_HIDE_EASING}, opacity ${opacityDurationMs}ms ease-out`,
+  };
+}
+
+export const MACOS_MIN_FLOATING_EDGE_OFFSET_PX = 12;
+
+export function buildQuickPlacementPatch(
+  placement: DockPlacement,
+  currentEdgeOffset: number,
+): Pick<DockSettings, 'placement' | 'edgeOffset'> {
+  return {
+    placement,
+    edgeOffset: Math.max(
+      MACOS_MIN_FLOATING_EDGE_OFFSET_PX,
+      clampNumber(currentEdgeOffset, 0, 32, MACOS_MIN_FLOATING_EDGE_OFFSET_PX),
+    ),
+  };
+}
+
 const VALID_PLACEMENTS = new Set<DockPlacement>(['Bottom', 'Left', 'Right']);
 const VALID_THEMES = new Set<ThemePreference>(['dark', 'light', 'system']);
 const VALID_WALLPAPERS = new Set<WallpaperId>([
@@ -484,6 +546,14 @@ export function parseAndRecoverSettings(
         : fallbackSettings.showOnAllMonitors,
     autoHide: typeof obj.autoHide === 'boolean' ? obj.autoHide : fallbackSettings.autoHide,
     autoHideDelayMs: clampNumber(obj.autoHideDelayMs, 0, 1200, fallbackSettings.autoHideDelayMs),
+    autoHideDurationMs: Math.round(
+      clampNumber(
+        obj.autoHideDurationMs,
+        AUTO_HIDE_DURATION_MIN_MS,
+        AUTO_HIDE_DURATION_MAX_MS,
+        fallbackSettings.autoHideDurationMs,
+      ),
+    ),
     iconSize: clampNumber(obj.iconSize, 40, 72, fallbackSettings.iconSize),
     magnification:
       typeof obj.magnification === 'boolean' ? obj.magnification : fallbackSettings.magnification,

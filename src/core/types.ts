@@ -75,6 +75,7 @@ export interface DockSettings {
   showOnAllMonitors: boolean;
   autoHide: boolean;
   autoHideDelayMs: number;
+  autoHideDurationMs: number;
   iconSize: number;
   magnification: boolean;
   magnificationBoost: number;

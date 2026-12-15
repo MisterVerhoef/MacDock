@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyExternalDropBatch,
+  buildQuickPlacementPatch,
   calculateMagnificationScale,
   computeCanonicalIdentity,
   computeMultiMonitorPreviewLayout,
@@ -10,6 +11,7 @@ import {
   parseAndRecoverSettings,
   removeDockItem,
   reorderDockItems,
+  resolveAutoHideTransition,
   resolveDockSurfaceRgba,
   resolveIndicatorHex,
   resolveMonitorPlacement,
@@ -54,6 +56,7 @@ const fallbackSettings: DockSettings = {
   showOnAllMonitors: false,
   autoHide: false,
   autoHideDelayMs: 250,
+  autoHideDurationMs: 320,
   iconSize: 54,
   magnification: true,
   magnificationBoost: 0.42,
@@ -375,4 +378,56 @@ test('appearance helpers sanitize hex colors, resolve tint RGBA & indicators, an
   assert.equal(recovered.settings.indicatorStyle, 'glow');
   assert.equal(recovered.settings.indicatorColor, 'rose');
   assert.equal(recovered.settings.wallpaper, 'liquid-wave');
+});
+
+test('resolveAutoHideTransition computes smooth durations, speed labels, reducedMotion override, and JSON clamping', () => {
+  const fast = resolveAutoHideTransition(160, false);
+  assert.equal(fast.durationMs, 160);
+  assert.equal(fast.speedLabel, 'Snel');
+  assert.ok(fast.cssTransition.includes('160ms'));
+
+  const smooth = resolveAutoHideTransition(320, false);
+  assert.equal(smooth.durationMs, 320);
+  assert.equal(smooth.speedLabel, 'Vloeiend');
+  assert.ok(smooth.cssTransition.includes('cubic-bezier(0.22, 1, 0.36, 1)'));
+
+  const calm = resolveAutoHideTransition(560, false);
+  assert.equal(calm.durationMs, 560);
+  assert.equal(calm.speedLabel, 'Rustig');
+
+  const clampedLow = resolveAutoHideTransition(20, false);
+  assert.equal(clampedLow.durationMs, 120);
+  const clampedHigh = resolveAutoHideTransition(2500, false);
+  assert.equal(clampedHigh.durationMs, 700);
+
+  const reduced = resolveAutoHideTransition(320, true);
+  assert.equal(reduced.durationMs, 0);
+  assert.equal(reduced.cssTransition, 'none');
+
+  const parsedHigh = parseAndRecoverSettings(
+    JSON.stringify({ schemaVersion: 1, autoHide: true, autoHideDurationMs: 1800, pinnedItems: sampleItems }),
+    fallbackSettings,
+  );
+  assert.equal(parsedHigh.settings.autoHide, true);
+  assert.equal(parsedHigh.settings.autoHideDurationMs, 700);
+
+  const parsedLow = parseAndRecoverSettings(
+    JSON.stringify({ schemaVersion: 1, autoHideDurationMs: 40, pinnedItems: sampleItems }),
+    fallbackSettings,
+  );
+  assert.equal(parsedLow.settings.autoHideDurationMs, 120);
+});
+
+test('buildQuickPlacementPatch switches edge while preserving macOS-style floating margins', () => {
+  const fromFlushLeft = buildQuickPlacementPatch('Left', 0);
+  assert.equal(fromFlushLeft.placement, 'Left');
+  assert.equal(fromFlushLeft.edgeOffset, 12);
+
+  const keepGenerousRight = buildQuickPlacementPatch('Right', 20);
+  assert.equal(keepGenerousRight.placement, 'Right');
+  assert.equal(keepGenerousRight.edgeOffset, 20);
+
+  const clampedMax = buildQuickPlacementPatch('Bottom', 64);
+  assert.equal(clampedMax.placement, 'Bottom');
+  assert.equal(clampedMax.edgeOffset, 32);
 });

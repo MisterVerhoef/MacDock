@@ -91,6 +91,7 @@ export const DEFAULT_SETTINGS: DockSettings = {
   showOnAllMonitors: false,
   autoHide: false,
   autoHideDelayMs: 220,
+  autoHideDurationMs: 320,
   iconSize: 52,
   magnification: true,
   magnificationBoost: 0.42,

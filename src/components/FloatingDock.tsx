@@ -9,6 +9,7 @@ import type {
 import {
   calculateMagnificationScale,
   computeCanonicalIdentity,
+  resolveAutoHideTransition,
   resolveDockSurfaceRgba,
   resolveIndicatorHex,
 } from '../core/dockEngine';
@@ -288,28 +289,41 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
     }
   };
 
-  // Positioning classes & dynamic edgeOffset
+  // Positioning classes & dynamic macOS floating edgeOffset
   const containerPositionClass =
     settings.placement === 'Bottom'
       ? 'left-1/2 -translate-x-1/2'
-      : settings.placement === 'Left'
-        ? 'top-1/2 -translate-y-1/2'
-        : 'top-1/2 -translate-y-1/2';
+      : '-translate-y-1/2';
+
+  const topSafeInsetPx = 28;
+  const bottomSafeInsetPx = settings.showWindowsTaskbar ? 52 : 0;
+  const verticalCenterOffsetPx = Math.round((topSafeInsetPx - bottomSafeInsetPx) / 2);
 
   const containerEdgeStyle: React.CSSProperties =
     settings.placement === 'Bottom'
-      ? { bottom: `${(settings.showWindowsTaskbar ? 52 : 0) + settings.edgeOffset}px` }
+      ? { bottom: `${bottomSafeInsetPx + settings.edgeOffset}px` }
       : settings.placement === 'Left'
-        ? { left: `${settings.edgeOffset}px` }
-        : { right: `${settings.edgeOffset}px` };
+        ? {
+            left: `${settings.edgeOffset}px`,
+            top: `calc(50% + ${verticalCenterOffsetPx}px)`,
+          }
+        : {
+            right: `${settings.edgeOffset}px`,
+            top: `calc(50% + ${verticalCenterOffsetPx}px)`,
+          };
+
+  const autoHideTransition = resolveAutoHideTransition(
+    settings.autoHideDurationMs,
+    settings.reducedMotion,
+  );
 
   const autoHideTransformClass = !revealed
     ? settings.placement === 'Bottom'
-      ? 'translate-y-[120%] opacity-0 pointer-events-none'
+      ? 'translate-y-[120%] scale-[0.96] opacity-0 pointer-events-none'
       : settings.placement === 'Left'
-        ? '-translate-x-[120%] opacity-0 pointer-events-none'
-        : 'translate-x-[120%] opacity-0 pointer-events-none'
-    : 'opacity-100';
+        ? '-translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
+        : 'translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
+    : 'scale-100 opacity-100';
 
   const isLiquidGlass = settings.glassMaterial === 'liquid-glass';
   const isSolidMaterial = settings.glassMaterial === 'solid';
@@ -456,8 +470,17 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
       <nav
         aria-label="MacDock programma-balk"
         data-testid="floating-dock-wrapper"
-        style={containerEdgeStyle}
-        className={`fixed z-40 ${containerPositionClass} ${transitionClass} ${autoHideTransformClass}`}
+        data-placement={settings.placement}
+        data-auto-hide={settings.autoHide ? 'true' : 'false'}
+        data-auto-hide-revealed={revealed ? 'true' : 'false'}
+        data-auto-hide-duration-ms={autoHideTransition.durationMs}
+        style={{
+          ...containerEdgeStyle,
+          transition: autoHideTransition.cssTransition,
+        }}
+        className={`fixed z-40 ${containerPositionClass} ${
+          settings.autoHide && !settings.reducedMotion ? 'will-change-transform' : ''
+        } ${autoHideTransformClass}`}
       >
         <div
           ref={dockRef}
@@ -617,7 +640,11 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                     {/* Running indicator */}
                     <div
                       className={`flex items-center justify-center ${
-                        isVertical ? 'absolute -left-1.5 top-1/2 -translate-y-1/2' : 'mt-1 h-1.5'
+                        isVertical
+                          ? settings.placement === 'Right'
+                            ? 'absolute -right-1.5 top-1/2 -translate-y-1/2'
+                            : 'absolute -left-1.5 top-1/2 -translate-y-1/2'
+                          : 'mt-1 h-1.5'
                       }`}
                       aria-hidden="true"
                     >
@@ -710,7 +737,11 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                       </button>
                       <div
                         className={`flex items-center justify-center ${
-                          isVertical ? 'absolute -left-1.5 top-1/2 -translate-y-1/2' : 'mt-1 h-1.5'
+                          isVertical
+                            ? settings.placement === 'Right'
+                              ? 'absolute -right-1.5 top-1/2 -translate-y-1/2'
+                              : 'absolute -left-1.5 top-1/2 -translate-y-1/2'
+                            : 'mt-1 h-1.5'
                         }`}
                         aria-hidden="true"
                       >

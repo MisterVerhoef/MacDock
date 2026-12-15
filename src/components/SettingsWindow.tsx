@@ -5,6 +5,9 @@ import {
   Monitor,
   Moon,
   Palette,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -21,7 +24,14 @@ import type {
   ThemePreference,
   WallpaperId,
 } from '../core/types';
-import { sanitizeHexColor, serializeSettingsJson } from '../core/dockEngine';
+import {
+  AUTO_HIDE_DURATION_MAX_MS,
+  AUTO_HIDE_DURATION_MIN_MS,
+  buildQuickPlacementPatch,
+  resolveAutoHideTransition,
+  sanitizeHexColor,
+  serializeSettingsJson,
+} from '../core/dockEngine';
 import {
   DOCK_STYLE_PRESETS,
   DOCK_TINT_SWATCHES,
@@ -159,28 +169,72 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
           })}
         </nav>
 
-        {/* Quiet Sidebar Quick Actions (Desktop) */}
-        <div className="hidden sm:flex flex-col gap-1 p-2.5 border-t border-slate-900/[0.07] dark:border-white/[0.08]">
-          <button
-            type="button"
-            onClick={() => onUpdateSettings({ theme: effectiveDark ? 'light' : 'dark' })}
-            className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.07] flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            {effectiveDark ? (
-              <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-            ) : (
-              <Moon className="w-3.5 h-3.5 text-sky-600 shrink-0" />
-            )}
-            <span>{effectiveDark ? 'Schakel naar licht' : 'Schakel naar donker'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onResetDefaults}
-            className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.07] flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-            <span>Standaard Dock</span>
-          </button>
+        {/* Quick Dock Position Switcher + Quiet Actions (Always accessible from every tab) */}
+        <div className="hidden sm:flex flex-col gap-2 p-2.5 border-t border-slate-900/[0.07] dark:border-white/[0.08]">
+          <div data-testid="quick-placement-switcher" className="space-y-1.5">
+            <div className="flex items-center justify-between px-1">
+              <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                Dock-positie
+              </span>
+              <span className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {Math.max(12, settings.edgeOffset)}px marge
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-900/[0.06] dark:bg-black/35 border border-slate-900/[0.06] dark:border-white/[0.08]">
+              {(
+                [
+                  { id: 'Left', label: 'Links', icon: <PanelLeft className="w-3.5 h-3.5" /> },
+                  { id: 'Bottom', label: 'Onder', icon: <PanelBottom className="w-3.5 h-3.5" /> },
+                  { id: 'Right', label: 'Rechts', icon: <PanelRight className="w-3.5 h-3.5" /> },
+                ] as { id: DockPlacement; label: string; icon: React.ReactNode }[]
+              ).map((pos) => {
+                const active = settings.placement === pos.id;
+                return (
+                  <button
+                    key={pos.id}
+                    type="button"
+                    data-testid={`quick-placement-${pos.id}`}
+                    aria-pressed={active}
+                    title={`Verplaats Dock naar ${pos.label.toLowerCase()} met zwevende marge`}
+                    onClick={() =>
+                      onUpdateSettings(buildQuickPlacementPatch(pos.id, settings.edgeOffset))
+                    }
+                    className={`py-1.5 px-1 rounded-lg flex flex-col items-center justify-center gap-0.5 text-[10.5px] font-medium transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-sky-500 ${
+                      active
+                        ? 'bg-white dark:bg-white/16 text-slate-950 dark:text-white shadow-xs ring-1 ring-slate-900/10 dark:ring-white/20'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-900/[0.04] dark:hover:bg-white/[0.06]'
+                    }`}
+                  >
+                    {pos.icon}
+                    <span>{pos.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-0.5 pt-1 border-t border-slate-900/[0.06] dark:border-white/[0.07]">
+            <button
+              type="button"
+              onClick={() => onUpdateSettings({ theme: effectiveDark ? 'light' : 'dark' })}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-700 dark:text-slate-300 hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.07] flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {effectiveDark ? (
+                <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              ) : (
+                <Moon className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+              )}
+              <span>{effectiveDark ? 'Schakel naar licht' : 'Schakel naar donker'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={onResetDefaults}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-slate-900/[0.05] dark:hover:bg-white/[0.07] flex items-center gap-2 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5 shrink-0" />
+              <span>Standaard Dock</span>
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -775,13 +829,63 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                   Gedrag & Windows 11-integratie
                 </h3>
                 <div className={GROUP_CARD_CLASS}>
-                  <div className="p-3.5">
+                  <div className="p-3.5 space-y-3">
                     <ToggleRow
                       label="Automatisch verbergen (Auto-Hide)"
-                      description="Schuift de Dock weg tot je de schermrand aanraakt met de muis."
+                      description="Schuift de Dock soepel weg tot je de schermrand aanraakt met de muis."
                       checked={settings.autoHide}
                       onChange={(v) => onUpdateSettings({ autoHide: v })}
                     />
+
+                    <div
+                      data-testid="autohide-speed-control"
+                      className={`pt-2.5 border-t border-slate-900/[0.06] dark:border-white/[0.07] space-y-3 transition-opacity ${
+                        settings.autoHide ? 'opacity-100' : 'opacity-60'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2.5">
+                        <div className="min-w-0">
+                          <div className="text-xs font-medium text-slate-900 dark:text-white">
+                            Transitiesnelheid automatisch verbergen
+                          </div>
+                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Bepaalt hoe soepel de Dock in- en uitschuift langs de schermrand.
+                          </div>
+                        </div>
+
+                        <div className={SEGMENT_TRACK_CLASS}>
+                          {(
+                            [
+                              { label: 'Snel', ms: 180 },
+                              { label: 'Vloeiend', ms: 320 },
+                              { label: 'Rustig', ms: 520 },
+                            ] as const
+                          ).map((preset) => (
+                            <SegmentButton
+                              key={preset.label}
+                              label={preset.label}
+                              active={Math.abs(settings.autoHideDurationMs - preset.ms) <= 20}
+                              onClick={() => onUpdateSettings({ autoHideDurationMs: preset.ms })}
+                            />
+                          ))}
+                        </div>
+                      </div>
+
+                      <SliderControl
+                        label="Animatieduur"
+                        value={settings.autoHideDurationMs}
+                        min={AUTO_HIDE_DURATION_MIN_MS}
+                        max={AUTO_HIDE_DURATION_MAX_MS}
+                        step={20}
+                        displayValue={
+                          settings.reducedMotion
+                            ? 'Direct (verminderde beweging)'
+                            : `${resolveAutoHideTransition(settings.autoHideDurationMs, false).speedLabel} · ${settings.autoHideDurationMs} ms`
+                        }
+                        effectiveDark={effectiveDark}
+                        onChange={(v) => onUpdateSettings({ autoHideDurationMs: v })}
+                      />
+                    </div>
                   </div>
                   <div className="p-3.5">
                     <ToggleRow

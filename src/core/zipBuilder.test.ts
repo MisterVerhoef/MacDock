@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildZipArchive, crc32 } from './zipBuilder';
 import { buildWinUIProjectFiles } from '../data/winuiTemplates';
+import { buildRustProjectFiles } from '../data/rustTemplates';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 
 test('crc32 matches standard IEEE 802.3 vector', () => {
@@ -183,6 +184,46 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
     'MacDockNative.cs must include HKCU auto-start with Windows and HasTaskbarV3 settings migration',
   );
   assert.ok(
+    nativeCs.content.includes('AutoHideDurationMs') &&
+      nativeCs.content.includes('HasAutoHideV4') &&
+      nativeCs.content.includes('SetAutoHideRevealed') &&
+      nativeCs.content.includes('PollAutoHideState') &&
+      nativeCs.content.includes('DoubleAnimation') &&
+      nativeCs.content.includes('CubicEase') &&
+      nativeCs.content.includes('Transitiesnelheid verbergen') &&
+      nativeCs.content.includes('Dock-positie') &&
+      nativeCs.content.includes('_settings.EdgeOffset < 12.0'),
+    'MacDockNative.cs must include smooth animated Auto-Hide and quick Dock-positie floating margin switcher',
+  );
+  assert.ok(
+    nativeCs.content.includes('class WindowsShellOverlayDetector') &&
+      nativeCs.content.includes('StartMenuExperienceHost') &&
+      nativeCs.content.includes('SearchHost') &&
+      nativeCs.content.includes('ShellExperienceHost') &&
+      nativeCs.content.includes('ShellHost') &&
+      nativeCs.content.includes('class MacDockStartMenuWindow') &&
+      nativeCs.content.includes('enum StartMenuCategory') &&
+      nativeCs.content.includes('StartMenuFavoriteKeys') &&
+      nativeCs.content.includes('IsSystemApp') &&
+      nativeCs.content.includes('ToggleFavoriteCandidateFromStartMenu') &&
+      nativeCs.content.includes('"Favorieten"') &&
+      nativeCs.content.includes('"Geïnstalleerd"') &&
+      nativeCs.content.includes('"Systeem"') &&
+      nativeCs.content.includes('PositionStartMenuRelativeToDock') &&
+      nativeCs.content.includes('SetShellOverlayDucking') &&
+      nativeCs.content.includes('HasStartOverlayV5') &&
+      nativeCs.content.includes('UseMacDockStartMenu') &&
+      nativeCs.content.includes('DuckDockForWindowsShellOverlays') &&
+      nativeCs.content.includes('Eigen MacDock-startmenu') &&
+      nativeCs.content.includes('Dock wegduiken bij Windows-menu'),
+    'MacDockNative.cs must include floating MacDockStartMenuWindow with Favorieten/Geïnstalleerd/Systeem tabs and automatic shell-overlay ducking',
+  );
+  assert.equal(
+    nativeCs.content.includes('AddSelectedDockItems(new List<AppCandidate>'),
+    false,
+    'PinAppCandidateFromStartMenu must convert AppCandidate to DockItem before calling AddSelectedDockItems',
+  );
+  assert.ok(
     projectFiles.some((f) => f.path === 'src/MacDock.App/app.manifest'),
     'Expected PerMonitorV2 app.manifest',
   );
@@ -212,6 +253,126 @@ with zipfile.ZipFile(sys.argv[1], 'r') as z:
       { encoding: 'utf8' },
     );
     assert.equal(Number(out.trim()), projectFiles.length);
+  } finally {
+    fs.rmSync(tmpZip, { force: true });
+  }
+});
+
+test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Cargo ZIP with GitHub Actions CI', () => {
+  const rustFiles = buildRustProjectFiles(DEFAULT_SETTINGS);
+  assert.ok(rustFiles.length >= 12, 'Expected full modular Rust Cargo project + CI workflow');
+
+  const requiredPaths = [
+    'README-RUST.md',
+    'Cargo.toml',
+    'build.rs',
+    'assets/app.manifest',
+    'src/main.rs',
+    'src/settings.rs',
+    'src/dock_engine.rs',
+    'src/win32/mod.rs',
+    'src/win32/taskbar.rs',
+    'src/win32/monitors.rs',
+    'src/win32/shell_overlay.rs',
+    'src/render/mod.rs',
+    'src/render/d2d_dock.rs',
+    '.github/workflows/build-windows.yml',
+    'Herstel-Windows-Taakbalk.bat',
+  ];
+  for (const p of requiredPaths) {
+    assert.ok(
+      rustFiles.some((f) => f.path === p),
+      `Expected ${p} in pure Rust project`,
+    );
+  }
+
+  const cargoToml = rustFiles.find((f) => f.path === 'Cargo.toml')!.content;
+  assert.ok(
+    cargoToml.includes('Win32_Graphics_Direct2D') &&
+      cargoToml.includes('Win32_Graphics_DirectComposition') &&
+      cargoToml.includes('panic = "unwind"'),
+    'Cargo.toml must enable Direct2D/DirectComposition and unwind panic safety for taskbar restoration',
+  );
+
+  const d2dDock = rustFiles.find((f) => f.path === 'src/render/d2d_dock.rs')!.content;
+  assert.ok(
+    d2dDock.includes('DCompositionCreateDevice') &&
+      d2dDock.includes('D2D1CreateFactory') &&
+      d2dDock.includes('WS_EX_NOREDIRECTIONBITMAP') &&
+      d2dDock.includes('is_windows_shell_overlay_active') &&
+      d2dDock.includes('KillTimer'),
+    'd2d_dock.rs must use Direct2D + DirectComposition, shell-overlay ducking, and idle timer cleanup',
+  );
+
+  const workflow = rustFiles.find((f) => f.path === '.github/workflows/build-windows.yml')!.content;
+  assert.ok(
+    workflow.includes('windows-latest') &&
+      workflow.includes('cargo test') &&
+      workflow.includes('cargo build --release --target x86_64-pc-windows-msvc') &&
+      workflow.includes('MacDock-Rust-Windows11.zip'),
+    'GitHub Actions workflow must test, build release exe, and package MacDock-Rust-Windows11.zip',
+  );
+
+  // Verify brace/paren/bracket balance across every generated .rs source file
+  for (const file of rustFiles.filter((f) => f.path.endsWith('.rs'))) {
+    let braces = 0;
+    let parens = 0;
+    let brackets = 0;
+    const src = file.content;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '/' && src[i + 1] === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === 'r' && src[i + 1] === '#' && src[i + 2] === '"') {
+        i += 3;
+        while (i < src.length && !(src[i] === '"' && src[i + 1] === '#')) i++;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        while (i < src.length && src[i] !== '"') {
+          if (src[i] === '\\') i++;
+          i++;
+        }
+        continue;
+      }
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    assert.deepEqual(
+      { file: file.path, braces, parens, brackets },
+      { file: file.path, braces: 0, parens: 0, brackets: 0 },
+      `Unbalanced delimiters in ${file.path}`,
+    );
+  }
+
+  const zipBytes = buildZipArchive(
+    rustFiles.map((f) => ({ path: `MacDock-Rust-Windows11/${f.path}`, content: f.content })),
+  );
+  const tmpZip = path.join(os.tmpdir(), `macdock-rust-test-${Date.now()}.zip`);
+  fs.writeFileSync(tmpZip, zipBytes);
+  try {
+    const out = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import zipfile, sys
+with zipfile.ZipFile(sys.argv[1], 'r') as z:
+    bad = z.testzip()
+    assert bad is None, f"Corrupt entry: {bad}"
+    print(len(z.namelist()))`,
+        tmpZip,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(Number(out.trim()), rustFiles.length);
   } finally {
     fs.rmSync(tmpZip, { force: true });
   }

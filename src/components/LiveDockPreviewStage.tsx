@@ -201,25 +201,40 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
         </div>
       </div>
 
-      {/* Live Miniature Dock anchored cleanly to bottom with dynamic edgeOffset */}
+      {/* Live Miniature Dock anchored cleanly to active edge with dynamic floating edgeOffset */}
       <div
-        className="absolute inset-x-0 bottom-0 flex justify-center pointer-events-none transition-all duration-150"
-        style={{ paddingBottom: scaledEdgePx }}
+        className={`absolute pointer-events-none transition-all duration-150 flex ${
+          settings.placement === 'Left'
+            ? 'inset-y-0 left-0 items-center pt-5'
+            : settings.placement === 'Right'
+              ? 'inset-y-0 right-0 items-center pt-5'
+              : 'inset-x-0 bottom-0 justify-center'
+        }`}
+        style={
+          settings.placement === 'Left'
+            ? { paddingLeft: Math.max(8, scaledEdgePx) }
+            : settings.placement === 'Right'
+              ? { paddingRight: Math.max(8, scaledEdgePx) }
+              : { paddingBottom: scaledEdgePx }
+        }
       >
         <div
           data-testid="settings-live-mini-dock"
           data-glass-material={settings.glassMaterial}
           data-corner-radius={settings.cornerRadius}
           data-indicator-style={settings.indicatorStyle}
+          data-placement={settings.placement}
           style={{
             ...surfaceStyle,
-            paddingLeft: scaledPadX,
-            paddingRight: scaledPadX,
-            paddingTop: scaledPadY,
-            paddingBottom: scaledPadY,
-            gap: scaledGapPx,
+            paddingLeft: settings.placement === 'Bottom' ? scaledPadX : Math.max(5, scaledPadY),
+            paddingRight: settings.placement === 'Bottom' ? scaledPadX : Math.max(5, scaledPadY),
+            paddingTop: settings.placement === 'Bottom' ? scaledPadY : Math.max(6, scaledPadY),
+            paddingBottom: settings.placement === 'Bottom' ? scaledPadY : Math.max(6, scaledPadY),
+            gap: settings.placement === 'Bottom' ? scaledGapPx : Math.max(2, Math.round(scaledGapPx * 0.65)),
           }}
-          className="relative pointer-events-auto flex items-center transition-all duration-150"
+          className={`relative pointer-events-auto flex items-center transition-all duration-150 ${
+            settings.placement === 'Bottom' ? 'flex-row' : 'flex-col'
+          }`}
         >
           {/* Liquid Glass optical specular & chromatic dispersion rim */}
           {isLiquid && (
@@ -247,56 +262,85 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
             </div>
           )}
 
-          {PREVIEW_APPS.map((app) => (
-            <div
-              key={app.id}
-              className="relative z-10 flex flex-col items-center group transition-transform duration-150 hover:-translate-y-1"
-            >
+          {(settings.placement === 'Bottom' ? PREVIEW_APPS : PREVIEW_APPS.slice(0, 4)).map((app) => {
+            const verticalIconPx = Math.max(16, Math.min(20, Math.round(scaledIconPx * 0.56)));
+            const iconDrawPx = settings.placement === 'Bottom' ? scaledIconPx : verticalIconPx;
+            return (
               <div
-                className={`flex items-center justify-center transition-all duration-150 ${
-                  settings.showIconBackgrounds
-                    ? effectiveDark
-                      ? 'bg-white/14 border border-white/22 shadow-xs'
-                      : 'bg-slate-900/8 border border-slate-900/12 shadow-xs'
-                    : ''
+                key={app.id}
+                className={`relative z-10 flex items-center group transition-transform duration-150 ${
+                  settings.placement === 'Bottom'
+                    ? 'flex-col hover:-translate-y-1'
+                    : settings.placement === 'Left'
+                      ? 'flex-row hover:translate-x-0.5'
+                      : 'flex-row-reverse hover:-translate-x-0.5'
                 }`}
-                style={{
-                  width: scaledIconPx + (settings.showIconBackgrounds ? 6 : 0),
-                  height: scaledIconPx + (settings.showIconBackgrounds ? 6 : 0),
-                  borderRadius: settings.showIconBackgrounds
-                    ? Math.max(6, Math.round(scaledIconPx * 0.28))
-                    : 0,
-                }}
               >
-                <AppIcon iconId={app.iconId} size={scaledIconPx} />
-              </div>
-
-              {settings.showRunningIndicators && (
-                <div className="mt-1 h-1.5 flex items-center justify-center">
-                  <span
-                    aria-hidden="true"
-                    className={`block rounded-full transition-all duration-150 ${
-                      app.running ? 'opacity-100' : 'opacity-0'
-                    }`}
-                    style={{
-                      width:
-                        settings.indicatorStyle === 'pill'
-                          ? 12
-                          : settings.indicatorStyle === 'glow'
-                            ? 6
-                            : 4,
-                      height: settings.indicatorStyle === 'pill' ? 2.5 : 4,
-                      backgroundColor: indicatorHex,
-                      boxShadow:
-                        app.running && settings.indicatorStyle === 'glow'
-                          ? `0 0 8px 1.5px ${indicatorHex}`
-                          : 'none',
-                    }}
-                  />
+                <div
+                  className={`flex items-center justify-center transition-all duration-150 ${
+                    settings.showIconBackgrounds
+                      ? effectiveDark
+                        ? 'bg-white/14 border border-white/22 shadow-xs'
+                        : 'bg-slate-900/8 border border-slate-900/12 shadow-xs'
+                      : ''
+                  }`}
+                  style={{
+                    width: iconDrawPx + (settings.showIconBackgrounds ? 4 : 0),
+                    height: iconDrawPx + (settings.showIconBackgrounds ? 4 : 0),
+                    borderRadius: settings.showIconBackgrounds
+                      ? Math.max(5, Math.round(iconDrawPx * 0.28))
+                      : 0,
+                  }}
+                >
+                  <AppIcon iconId={app.iconId} size={iconDrawPx} />
                 </div>
-              )}
-            </div>
-          ))}
+
+                {settings.showRunningIndicators && (
+                  <div
+                    className={`flex items-center justify-center ${
+                      settings.placement === 'Bottom'
+                        ? 'mt-1 h-1.5'
+                        : settings.placement === 'Left'
+                          ? 'mr-1 -order-1 w-1.5'
+                          : 'ml-1 -order-1 w-1.5'
+                    }`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`block rounded-full transition-all duration-150 ${
+                        app.running ? 'opacity-100' : 'opacity-0'
+                      }`}
+                      style={{
+                        width:
+                          settings.placement === 'Bottom'
+                            ? settings.indicatorStyle === 'pill'
+                              ? 12
+                              : settings.indicatorStyle === 'glow'
+                                ? 6
+                                : 4
+                            : settings.indicatorStyle === 'pill'
+                              ? 2.5
+                              : 3.5,
+                        height:
+                          settings.placement === 'Bottom'
+                            ? settings.indicatorStyle === 'pill'
+                              ? 2.5
+                              : 4
+                            : settings.indicatorStyle === 'pill'
+                              ? 9
+                              : 3.5,
+                        backgroundColor: indicatorHex,
+                        boxShadow:
+                          app.running && settings.indicatorStyle === 'glow'
+                            ? `0 0 8px 1.5px ${indicatorHex}`
+                            : 'none',
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>
