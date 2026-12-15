@@ -460,7 +460,9 @@ mod tests {
             "UseMacDockStartMenu": true,
             "DuckDockForWindowsShellOverlays": true
         }"#;
-        let parsed: DockSettings = serde_json::from_str(sample).unwrap().sanitize();
+        let parsed = serde_json::from_str::<DockSettings>(sample)
+            .unwrap()
+            .sanitize();
         assert_eq!(parsed.placement, DockPlacement::Left);
         assert_eq!(parsed.auto_hide_duration_ms, 700);
         assert!(parsed.use_mac_dock_start_menu);
