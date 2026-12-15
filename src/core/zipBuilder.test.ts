@@ -377,3 +377,92 @@ with zipfile.ZipFile(sys.argv[1], 'r') as z:
     fs.rmSync(tmpZip, { force: true });
   }
 });
+
+test('GitHub Actions workflows and export script build C# and Rust .exe with Artifacts and automatic latest Release', () => {
+  const repoRoot = process.cwd();
+  const repoWorkflowPath = path.join(repoRoot, '.github', 'workflows', 'build-windows-exe.yml');
+  assert.ok(fs.existsSync(repoWorkflowPath), 'Expected repo-level .github/workflows/build-windows-exe.yml');
+
+  const repoWorkflow = fs.readFileSync(repoWorkflowPath, 'utf8');
+  assert.equal(repoWorkflow.includes('\t'), false, 'YAML workflow must not contain tab indentation');
+  for (const snippet of [
+    'contents: write',
+    'build-csharp:',
+    'build-rust:',
+    'publish-release:',
+    'needs: [ build-csharp, build-rust ]',
+    'scripts/export-windows-sources.ts --target=csharp',
+    'scripts/export-windows-sources.ts --target=rust',
+    'PresentationFramework.dll',
+    'dist-csharp\\MacDock.exe',
+    'MacDock-CSharp-Windows11.zip',
+    'cargo test',
+    'cargo build --release --target x86_64-pc-windows-msvc',
+    'dist-rust\\MacDock-Rust.exe',
+    'MacDock-Rust-Windows11.zip',
+    'actions/upload-artifact@v4',
+    'SHA256SUMS.txt',
+    'git tag -f latest',
+    'softprops/action-gh-release@v2',
+    'make_latest: true',
+  ]) {
+    assert.ok(repoWorkflow.includes(snippet), `Repo workflow missing required clause: ${snippet}`);
+  }
+
+  // Verify C# and Rust ZIP workflows both publish Artifacts and rolling latest Release
+  const csharpWorkflow = buildWinUIProjectFiles(DEFAULT_SETTINGS).find(
+    (f) => f.path === '.github/workflows/build-windows.yml',
+  );
+  assert.ok(csharpWorkflow, 'C# ZIP must include .github/workflows/build-windows.yml');
+  for (const snippet of [
+    'contents: write',
+    'csc.exe',
+    'dist\\MacDock.exe',
+    'MacDock-CSharp-Windows11.zip',
+    'actions/upload-artifact@v4',
+    'git tag -f latest',
+    'softprops/action-gh-release@v2',
+    'make_latest: true',
+  ]) {
+    assert.ok(csharpWorkflow.content.includes(snippet), `C# ZIP workflow missing: ${snippet}`);
+  }
+
+  const rustWorkflow = buildRustProjectFiles(DEFAULT_SETTINGS).find(
+    (f) => f.path === '.github/workflows/build-windows.yml',
+  );
+  assert.ok(rustWorkflow, 'Rust ZIP must include .github/workflows/build-windows.yml');
+  for (const snippet of [
+    'contents: write',
+    'cargo test',
+    'cargo build --release --target x86_64-pc-windows-msvc',
+    'dist/MacDock-Rust.exe',
+    'MacDock-Rust-Windows11.zip',
+    'actions/upload-artifact@v4',
+    'git tag -f latest',
+    'softprops/action-gh-release@v2',
+    'make_latest: true',
+  ]) {
+    assert.ok(rustWorkflow.content.includes(snippet), `Rust ZIP workflow missing: ${snippet}`);
+  }
+
+  // Run the actual CI export script end-to-end into a temp directory
+  const tmpExportDir = path.join(os.tmpdir(), `macdock-ci-export-${Date.now()}`);
+  try {
+    execFileSync(
+      'npx',
+      ['--yes', 'tsx', 'scripts/export-windows-sources.ts', '--target=all', `--out=${tmpExportDir}`],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', 'installer', 'MacDockNative.cs')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', 'src', 'MacDock.App', 'app.manifest')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', 'Herstel-Windows-Taakbalk.bat')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', '.github', 'workflows', 'build-windows.yml')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'Cargo.toml')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'src', 'render', 'd2d_dock.rs')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'Herstel-Windows-Taakbalk.bat')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', '.github', 'workflows', 'build-windows.yml')));
+  } finally {
+    fs.rmSync(tmpExportDir, { recursive: true, force: true });
+  }
+});
+

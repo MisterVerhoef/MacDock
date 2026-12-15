@@ -67,9 +67,9 @@ De instellingen zijn 1-op-1 compatibel met de C#-versie via \`%LocalAppData%\\Ma
 
 Push deze map naar een GitHub-repository. De meegeleverde workflow \`.github/workflows/build-windows.yml\`:
 - draait bij elke push automatisch \`cargo test\` op \`windows-latest\`,
-- bouwt \`macdock.exe\` in release-modus,
-- verpakt \`macdock.exe\` samen met \`Herstel-Windows-Taakbalk.bat\` in \`MacDock-Rust-Windows11.zip\`,
-- en publiceert bij een Git-tag (bijv. \`v0.1.0\`) direct een GitHub Release.
+- bouwt \`MacDock-Rust.exe\` in release-modus,
+- uploadt zowel \`MacDock-Rust.exe\` als \`MacDock-Rust-Windows11.zip\` als Actions Artifact,
+- en werkt bij elke push naar \`main\`/\`master\` direct de automatische **\`latest\` GitHub Release** bij (of publiceert een vaste release bij een \`v*\`-tag).
 
 ## Veiligheid & Noodherstel
 
@@ -1334,23 +1334,33 @@ unsafe extern "system" fn dock_wnd_proc(
     {
       path: '.github/workflows/build-windows.yml',
       language: 'yaml',
-      summary: 'GitHub Actions workflow op windows-latest voor cargo test, release build en automatische ZIP-publicatie',
+      summary: 'GitHub Actions workflow op windows-latest voor cargo test, release .exe Artifact en automatische latest Release bij elke push',
       content: `name: Build MacDock Rust (Windows 11)
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
     tags: [ 'v*' ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macdock-rust-\${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-windows:
+    name: Build Rust MacDock-Rust.exe (Windows 11)
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Install Rust MSVC toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -1366,25 +1376,54 @@ jobs:
       - name: Build Windows 11 release executable
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package MacDock-Rust-Windows11.zip
+      - name: Package MacDock-Rust.exe & ZIP
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/macdock.exe" "dist/MacDock.exe"
-          Copy-Item "Herstel-Windows-Taakbalk.bat" "dist/Herstel-Windows-Taakbalk.bat"
-          Compress-Archive -Path "dist/*" -DestinationPath "MacDock-Rust-Windows11.zip" -Force
+          New-Item -ItemType Directory -Force -Path dist/zip-stage | Out-Null
+          Copy-Item "target/x86_64-pc-windows-msvc/release/macdock.exe" "dist/MacDock-Rust.exe"
+          Copy-Item "dist/MacDock-Rust.exe" "dist/zip-stage/MacDock-Rust.exe"
+          Copy-Item "Herstel-Windows-Taakbalk.bat" "dist/zip-stage/Herstel-Windows-Taakbalk.bat"
+          Copy-Item "README-RUST.md" "dist/zip-stage/README-RUST.md"
+          Compress-Archive -Path "dist/zip-stage/*" -DestinationPath "dist/MacDock-Rust-Windows11.zip" -Force
 
-      - name: Upload Windows .exe Artifact
+      - name: Upload Rust Windows .exe Artifact
         uses: actions/upload-artifact@v4
         with:
           name: MacDock-Rust-Windows11
-          path: MacDock-Rust-Windows11.zip
+          path: |
+            dist/MacDock-Rust.exe
+            dist/MacDock-Rust-Windows11.zip
 
-      - name: Publish GitHub Release on tag
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Prepare release tag
+        if: github.event_name != 'pull_request'
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="\${GITHUB_SHA::7}"
+          if [[ "\${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="\${GITHUB_REF_NAME}"
+            TITLE="MacDock Rust voor Windows 11 (\${TAG})"
+          else
+            TAG="latest"
+            TITLE="MacDock Rust voor Windows 11 — Nieuwste build (\${SHORT_SHA})"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "\${GITHUB_SHA}"
+            git push -f origin refs/tags/latest
+          fi
+          echo "tag=\${TAG}" >> "\${GITHUB_OUTPUT}"
+          echo "title=\${TITLE}" >> "\${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release (latest / tag)
+        if: github.event_name != 'pull_request'
         uses: softprops/action-gh-release@v2
         with:
-          files: MacDock-Rust-Windows11.zip
+          tag_name: \${{ steps.meta.outputs.tag }}
+          name: \${{ steps.meta.outputs.title }}
+          make_latest: true
+          files: |
+            dist/MacDock-Rust.exe
+            dist/MacDock-Rust-Windows11.zip
 `,
     },
     {

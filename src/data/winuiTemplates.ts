@@ -3,7 +3,7 @@ import { serializeSettingsJson } from '../core/dockEngine';
 
 export interface WinUIProjectFile {
   path: string;
-  language: 'csharp' | 'xaml' | 'json' | 'xml' | 'batch' | 'markdown';
+  language: 'csharp' | 'xaml' | 'json' | 'xml' | 'batch' | 'markdown' | 'yaml';
   summary: string;
   content: string;
 }
@@ -11002,6 +11002,114 @@ public partial class MainWindow : Window
         return _renderedButtons.Count;
     }
 }
+`,
+    },
+    {
+      path: '.github/workflows/build-windows.yml',
+      language: 'yaml',
+      summary: 'GitHub Actions workflow die bij elke push automatisch MacDock.exe bouwt als Artifact en latest Release',
+      content: `name: Build MacDock C# (Windows 11)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: macdock-csharp-\${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-csharp:
+    name: Build C# MacDock.exe (Windows 11)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compile MacDock.exe (.NET Framework 4.8 csc.exe)
+        shell: pwsh
+        run: |
+          $fw = Join-Path $env:WINDIR "Microsoft.NET\\Framework64\\v4.0.30319"
+          $csc = Join-Path $fw "csc.exe"
+          New-Item -ItemType Directory -Force -Path dist/zip-stage | Out-Null
+
+          & $csc \`
+            /nologo \`
+            /optimize+ \`
+            /target:winexe \`
+            /platform:x64 \`
+            /codepage:65001 \`
+            /win32manifest:"src\\MacDock.App\\app.manifest" \`
+            /out:"dist\\MacDock.exe" \`
+            /r:"$fw\\System.dll" \`
+            /r:"$fw\\System.Core.dll" \`
+            /r:"$fw\\System.Drawing.dll" \`
+            /r:"$fw\\System.Windows.Forms.dll" \`
+            /r:"$fw\\System.Xaml.dll" \`
+            /r:"$fw\\System.Runtime.Serialization.dll" \`
+            /r:"$fw\\WPF\\WindowsBase.dll" \`
+            /r:"$fw\\WPF\\PresentationCore.dll" \`
+            /r:"$fw\\WPF\\PresentationFramework.dll" \`
+            "installer\\MacDockNative.cs"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "C# compilatie mislukt met exit code $LASTEXITCODE"
+          }
+
+          Copy-Item "dist\\MacDock.exe" "dist\\zip-stage\\MacDock.exe"
+          Copy-Item "Herstel-Windows-Taakbalk.bat" "dist\\zip-stage\\Herstel-Windows-Taakbalk.bat"
+          if (Test-Path "README.md") {
+            Copy-Item "README.md" "dist\\zip-stage\\README.md"
+          }
+          Compress-Archive -Path "dist\\zip-stage\\*" -DestinationPath "dist\\MacDock-CSharp-Windows11.zip" -Force
+
+      - name: Upload C# Windows .exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDock-CSharp-Windows11
+          path: |
+            dist/MacDock.exe
+            dist/MacDock-CSharp-Windows11.zip
+
+      - name: Prepare release tag
+        if: github.event_name != 'pull_request'
+        id: meta
+        shell: bash
+        run: |
+          SHORT_SHA="\${GITHUB_SHA::7}"
+          if [[ "\${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="\${GITHUB_REF_NAME}"
+            TITLE="MacDock voor Windows 11 (\${TAG})"
+          else
+            TAG="latest"
+            TITLE="MacDock voor Windows 11 — Nieuwste build (\${SHORT_SHA})"
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest "\${GITHUB_SHA}"
+            git push -f origin refs/tags/latest
+          fi
+          echo "tag=\${TAG}" >> "\${GITHUB_OUTPUT}"
+          echo "title=\${TITLE}" >> "\${GITHUB_OUTPUT}"
+
+      - name: Publish GitHub Release (latest / tag)
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: \${{ steps.meta.outputs.tag }}
+          name: \${{ steps.meta.outputs.title }}
+          make_latest: true
+          files: |
+            dist/MacDock.exe
+            dist/MacDock-CSharp-Windows11.zip
 `,
     },
     {

@@ -126,8 +126,8 @@ export const WinUICodeWindow: React.FC<WinUICodeWindowProps> = ({
 
         <span className="text-[11px] text-slate-500 dark:text-slate-400">
           {target === 'rust'
-            ? 'Cargo + GitHub Actions · deelt settings.json met C#'
-            : 'Ingebouwde .NET 4.8 compiler · actief op Windows 11'}
+            ? 'Cargo + GitHub Actions (.exe + latest Release) · deelt settings.json'
+            : 'Ingebouwde .NET 4.8 compiler · GitHub Actions (.exe + latest Release)'}
         </span>
       </div>
 
@@ -154,17 +154,17 @@ export const WinUICodeWindow: React.FC<WinUICodeWindowProps> = ({
                 2. Draai <code className="font-mono text-amber-600 dark:text-amber-400">cargo build --release</code>
               </span>
               <span aria-hidden="true">·</span>
-              <span>3. Of push naar GitHub voor automatische Windows .exe release</span>
+              <span>3. Of push naar GitHub voor automatische MacDock-Rust.exe + latest Release</span>
             </div>
           ) : (
             <div className="text-xs text-slate-600 dark:text-slate-300 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
               <span>1. Download de ZIP</span>
               <span aria-hidden="true">·</span>
-              <span>2. Pak uit op Windows 11</span>
-              <span aria-hidden="true">·</span>
               <span>
-                3. Dubbelklik <code className="font-mono text-sky-600 dark:text-sky-400">Installeer-MacDock.bat</code> voor directe installatie
+                2. Dubbelklik <code className="font-mono text-sky-600 dark:text-sky-400">Installeer-MacDock.bat</code>
               </span>
+              <span aria-hidden="true">·</span>
+              <span>3. Of push naar GitHub voor automatische MacDock.exe + latest Release</span>
             </div>
           )}
         </div>
