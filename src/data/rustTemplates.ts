@@ -189,6 +189,8 @@ use crate::settings::DockSettingsStore;
 #[cfg(windows)]
 fn run_windows_app() -> windows::core::Result<()> {
     use crate::render::d2d_dock::D2dDockWindow;
+    use crate::render::d2d_topbar::D2dTopBarWindow;
+    use crate::win32::appbar::unregister_all_appbars_safe;
     use crate::win32::monitors::enumerate_monitors;
     use crate::win32::taskbar::{install_panic_restore_hook, TaskbarFailsafeGuard};
     use windows::core::w;
@@ -228,7 +230,23 @@ fn run_windows_app() -> windows::core::Result<()> {
         .cloned()
         .expect("Minstens een Windows-beeldscherm vereist");
 
-    let _dock_window = D2dDockWindow::create(app_settings, target_monitor)?;
+    // Registreer eerst de bovenbalk als Windows AppBar (ABE_TOP) zodat gemaximaliseerde
+    // vensters er direct netjes onder passen en nooit overlappen.
+    let _topbar_window = if app_settings.show_top_menu_bar {
+        Some(D2dTopBarWindow::create(
+            app_settings.clone(),
+            target_monitor.clone(),
+        )?)
+    } else {
+        None
+    };
+
+    let dock_monitor = enumerate_monitors()
+        .into_iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(&target_monitor.device_name))
+        .unwrap_or(target_monitor);
+
+    let _dock_window = D2dDockWindow::create(app_settings, dock_monitor)?;
 
     unsafe {
         let mut msg = MSG::default();
@@ -236,6 +254,8 @@ fn run_windows_app() -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(_topbar_window);
+        unregister_all_appbars_safe();
         CoUninitialize();
     }
 
@@ -525,10 +545,24 @@ pub fn cubic_ease_out(t: f64) -> f64 {
     1.0 - (1.0 - clamped).powi(3)
 }
 
+/// Voorkomt dubbele bovenmarge wanneer Windows work_area al door de AppBar is verlaagd.
+pub fn compute_safe_vertical_span_px(
+    monitor_area: ScreenRect,
+    monitor_bounds: ScreenRect,
+    top_bar_inset_px: i32,
+) -> (i32, i32) {
+    let inset = top_bar_inset_px.max(0);
+    let area_bottom = monitor_area.top + monitor_area.height;
+    let safe_top = monitor_area.top.max(monitor_bounds.top + inset);
+    let safe_height = (area_bottom - safe_top).max(200);
+    (safe_top, safe_height)
+}
+
 /// Berekent de exacte fysieke vensterpositie op een monitor met behoud van zwevende marges
-/// en vrije ruimte onder de macOS-bovenbalk.
+/// en vrije ruimte onder de macOS-bovenbalk (zonder dubbele AppBar-inset).
 pub fn compute_dock_position_px(
     monitor_area: ScreenRect,
+    monitor_bounds: ScreenRect,
     dock_width_px: i32,
     dock_height_px: i32,
     placement: DockPlacement,
@@ -536,8 +570,8 @@ pub fn compute_dock_position_px(
     top_bar_inset_px: i32,
 ) -> (i32, i32) {
     let offset = edge_offset_px.clamp(0, 64);
-    let safe_top = monitor_area.top + top_bar_inset_px.max(0);
-    let safe_height = (monitor_area.height - top_bar_inset_px.max(0)).max(200);
+    let (safe_top, safe_height) =
+        compute_safe_vertical_span_px(monitor_area, monitor_bounds, top_bar_inset_px);
 
     match placement {
         DockPlacement::Bottom => {
@@ -593,12 +627,33 @@ mod tests {
             width: 1920,
             height: 1080,
         };
-        let (lx, ly) = compute_dock_position_px(monitor, 76, 540, DockPlacement::Left, 18, 30);
-        let (rx, ry) = compute_dock_position_px(monitor, 76, 540, DockPlacement::Right, 18, 30);
+        let (lx, ly) =
+            compute_dock_position_px(monitor, monitor, 76, 540, DockPlacement::Left, 18, 30);
+        let (rx, ry) =
+            compute_dock_position_px(monitor, monitor, 76, 540, DockPlacement::Right, 18, 30);
         assert_eq!(lx, 18);
         assert_eq!(rx, 1920 - 76 - 18);
         assert_eq!(ly, ry);
         assert!(ly >= 30 + 18);
+    }
+
+    #[test]
+    fn work_area_with_appbar_does_not_double_inset_top_bar() {
+        let bounds = ScreenRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let work_area = ScreenRect {
+            left: 0,
+            top: 30,
+            width: 1920,
+            height: 1002,
+        };
+        let (safe_top, safe_height) = compute_safe_vertical_span_px(work_area, bounds, 30);
+        assert_eq!(safe_top, 30);
+        assert_eq!(safe_height, 1002);
     }
 
     #[test]
@@ -613,8 +668,10 @@ mod tests {
     {
       path: 'src/win32/mod.rs',
       language: 'rust',
-      summary: 'Win32 OS-integratie modules (taakbalk-beheer, monitoren en shell-overlay detectie)',
+      summary: 'Win32 OS-integratie modules (AppBar, taakbalk-beheer, monitoren en shell-overlay detectie)',
       content: `#[cfg(windows)]
+pub mod appbar;
+#[cfg(windows)]
 pub mod monitors;
 #[cfg(windows)]
 pub mod shell_overlay;
@@ -623,10 +680,243 @@ pub mod taskbar;
 `,
     },
     {
+      path: 'src/win32/appbar.rs',
+      language: 'rust',
+      summary: 'Windows AppBar (SHAppBarMessage ABE_TOP) voor gemaximaliseerde vensters, per-monitor fullscreen detectie en veilige cleanup',
+      content: `use crate::win32::monitors::MonitorDescriptor;
+use std::sync::{Mutex, OnceLock};
+use windows::core::w;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Shell::{
+    SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    RegisterWindowMessageW, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE,
+};
+
+const IGNORED_FULLSCREEN_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+];
+
+static REGISTERED_APPBARS: OnceLock<Mutex<Vec<isize>>> = OnceLock::new();
+
+fn appbar_registry() -> &'static Mutex<Vec<isize>> {
+    REGISTERED_APPBARS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn track_appbar_handle(hwnd: HWND) {
+    if let Ok(mut list) = appbar_registry().lock() {
+        let raw = hwnd.0 as isize;
+        if raw != 0 && !list.contains(&raw) {
+            list.push(raw);
+        }
+    }
+}
+
+fn untrack_appbar_handle(hwnd: HWND) {
+    if let Ok(mut list) = appbar_registry().lock() {
+        let raw = hwnd.0 as isize;
+        list.retain(|&h| h != raw);
+    }
+}
+
+/// Verwijdert alle geregistreerde MacDock AppBars zodat Windows direct de volledige
+/// werkruimte herstelt bij afsluiten of een panic.
+pub fn unregister_all_appbars_safe() {
+    let handles: Vec<isize> = match appbar_registry().lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(_) => return,
+    };
+    for raw in handles {
+        if raw == 0 {
+            continue;
+        }
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: HWND(raw as *mut core::ffi::c_void),
+            ..Default::default()
+        };
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
+pub struct TopBarAppBar {
+    hwnd: HWND,
+    callback_msg: u32,
+    registered: bool,
+    updating: bool,
+    last_rect: RECT,
+}
+
+impl TopBarAppBar {
+    pub fn register(hwnd: HWND, monitor: &MonitorDescriptor, bar_height_dip: f64) -> Option<Self> {
+        let callback_msg = unsafe { RegisterWindowMessageW(w!("MacDock_Rust_TopBar_AppBarMsg")) };
+        if callback_msg == 0 {
+            return None;
+        }
+
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: hwnd,
+            uCallbackMessage: callback_msg,
+            ..Default::default()
+        };
+
+        let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
+        if ok == 0 {
+            return None;
+        }
+
+        track_appbar_handle(hwnd);
+        let mut appbar = Self {
+            hwnd,
+            callback_msg,
+            registered: true,
+            updating: false,
+            last_rect: RECT::default(),
+        };
+        appbar.update_position(monitor, bar_height_dip);
+        Some(appbar)
+    }
+
+    pub fn callback_msg(&self) -> u32 {
+        self.callback_msg
+    }
+
+    pub fn last_rect(&self) -> RECT {
+        self.last_rect
+    }
+
+    pub fn update_position(&mut self, monitor: &MonitorDescriptor, bar_height_dip: f64) -> RECT {
+        if !self.registered || self.updating {
+            return self.last_rect;
+        }
+
+        self.updating = true;
+        let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
+        let bar_height_px = (bar_height_dip * dpi_scale).round().max(24.0) as i32;
+
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            uCallbackMessage: self.callback_msg,
+            uEdge: ABE_TOP,
+            rc: RECT {
+                left: monitor.bounds.left,
+                top: monitor.bounds.top,
+                right: monitor.bounds.left + monitor.bounds.width,
+                bottom: monitor.bounds.top + bar_height_px,
+            },
+            ..Default::default()
+        };
+
+        unsafe {
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.left = monitor.bounds.left;
+            abd.rc.right = monitor.bounds.left + monitor.bounds.width;
+            abd.rc.bottom = abd.rc.top + bar_height_px;
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+
+            let width = (abd.rc.right - abd.rc.left).max(1);
+            let height = (abd.rc.bottom - abd.rc.top).max(1);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                abd.rc.left,
+                abd.rc.top,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+        }
+
+        self.last_rect = abd.rc;
+        self.updating = false;
+        abd.rc
+    }
+
+    pub fn unregister(&mut self) {
+        if !self.registered {
+            return;
+        }
+        self.registered = false;
+        untrack_appbar_handle(self.hwnd);
+
+        let mut abd = APPBARDATA {
+            cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+            hWnd: self.hwnd,
+            ..Default::default()
+        };
+        unsafe {
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+        }
+    }
+}
+
+impl Drop for TopBarAppBar {
+    fn drop(&mut self) {
+        self.unregister();
+    }
+}
+
+/// Detecteert of er op exact deze monitor een fullscreen game of video actief is.
+pub fn is_fullscreen_window_on_monitor(topbar_hwnd: HWND, monitor: &MonitorDescriptor) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || fg == topbar_hwnd || !IsWindowVisible(fg).as_bool() {
+            return false;
+        }
+
+        let mut fg_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+        if fg_pid == 0 || fg_pid == GetCurrentProcessId() {
+            return false;
+        }
+
+        let mut cls_buf = [0u16; 128];
+        let cls_len = GetClassNameW(fg, &mut cls_buf) as usize;
+        let class_name = String::from_utf16_lossy(&cls_buf[..cls_len]);
+        if IGNORED_FULLSCREEN_CLASSES
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(&class_name))
+        {
+            return false;
+        }
+
+        let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+        let bar_mon = MonitorFromWindow(topbar_hwnd, MONITOR_DEFAULTTONEAREST);
+        if !bar_mon.0.is_null() && fg_mon != bar_mon {
+            return false;
+        }
+
+        let mut rect = RECT::default();
+        if GetWindowRect(fg, &mut rect).is_err() {
+            return false;
+        }
+
+        let tol = 2;
+        rect.left <= monitor.bounds.left + tol
+            && rect.top <= monitor.bounds.top + tol
+            && rect.right >= monitor.bounds.left + monitor.bounds.width - tol
+            && rect.bottom >= monitor.bounds.top + monitor.bounds.height - tol
+    }
+}
+`,
+    },
+    {
       path: 'src/win32/taskbar.rs',
       language: 'rust',
       summary: 'Veilig verbergen/herstellen van alle Windows 11-taakbalken met RAII Drop-guard en panic-hook',
-      content: `use std::panic;
+      content: `use crate::win32::appbar::unregister_all_appbars_safe;
+use std::panic;
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -662,6 +952,7 @@ pub fn restore_all_taskbars_safe() {
 pub fn install_panic_restore_hook() {
     let previous = panic::take_hook();
     panic::set_hook(Box::new(move |info| {
+        unregister_all_appbars_safe();
         restore_all_taskbars_safe();
         previous(info);
     }));
@@ -890,9 +1181,11 @@ unsafe fn query_process_name_limited(pid: u32) -> Option<String> {
     {
       path: 'src/render/mod.rs',
       language: 'rust',
-      summary: 'Direct2D + DirectComposition GPU-renderlaag',
+      summary: 'Direct2D + DirectComposition GPU-renderlaag voor Dock en AppBar bovenbalk',
       content: `#[cfg(windows)]
 pub mod d2d_dock;
+#[cfg(windows)]
+pub mod d2d_topbar;
 `,
     },
     {
@@ -999,6 +1292,7 @@ impl D2dDockWindow {
         };
         let (pos_x, pos_y) = compute_dock_position_px(
             area,
+            monitor.bounds,
             width_px,
             height_px,
             settings.placement,
@@ -1301,6 +1595,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 };
                 let (mut bx, mut by) = compute_dock_position_px(
                     area,
+                    state.monitor.bounds,
                     state.width_px,
                     state.height_px,
                     state.settings.placement,
@@ -1336,6 +1631,476 @@ unsafe extern "system" fn dock_wnd_proc(
         }
         _ => {}
     }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+`,
+    },
+    {
+      path: 'src/render/d2d_topbar.rs',
+      language: 'rust',
+      summary: 'Direct2D + DirectComposition macOS-bovenbalk geregistreerd als Windows AppBar (ABE_TOP) met fullscreen auto-hide',
+      content: `use crate::settings::DockSettings;
+use crate::win32::appbar::{is_fullscreen_window_on_monitor, TopBarAppBar};
+use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, RegisterClassW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_BOTTOM,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+pub const TOP_BAR_HEIGHT_DIP: f64 = 30.0;
+const TIMER_FULLSCREEN_SANITY: usize = 101;
+
+struct TopBarWindowState {
+    settings: DockSettings,
+    monitor: MonitorDescriptor,
+    width_px: i32,
+    height_px: i32,
+    appbar: Option<TopBarAppBar>,
+    fullscreen_hidden: bool,
+    d2d_context: ID2D1DeviceContext,
+    swap_chain: IDXGISwapChain1,
+    dcomp_device: IDCompositionDevice,
+    _dcomp_target: IDCompositionTarget,
+    _dcomp_visual: IDCompositionVisual,
+}
+
+pub struct D2dTopBarWindow {
+    hwnd: HWND,
+}
+
+impl D2dTopBarWindow {
+    pub fn create(settings: DockSettings, monitor: MonitorDescriptor) -> Result<Self> {
+        let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
+        let initial_width = monitor.bounds.width.max(1);
+        let initial_height = (TOP_BAR_HEIGHT_DIP * dpi_scale).round().max(24.0) as i32;
+
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = w!("MacDockRustTopBarWindow");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(topbar_wnd_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            RegisterClassW(&wc);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("MacDock TopBar"),
+                WS_POPUP,
+                monitor.bounds.left,
+                monitor.bounds.top,
+                initial_width,
+                initial_height,
+                None,
+                None,
+                hinstance,
+                None,
+            )?;
+
+            let appbar = TopBarAppBar::register(hwnd, &monitor, TOP_BAR_HEIGHT_DIP);
+            let (width_px, height_px) = if let Some(ref ab) = appbar {
+                let rc = ab.last_rect();
+                ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+            } else {
+                (initial_width, initial_height)
+            };
+
+            let (d2d_context, swap_chain, dcomp_device, dcomp_target, dcomp_visual) =
+                init_topbar_d2d(hwnd, width_px as u32, height_px as u32, dpi_scale as f32)?;
+
+            let state = Box::new(TopBarWindowState {
+                settings,
+                monitor,
+                width_px,
+                height_px,
+                appbar,
+                fullscreen_hidden: false,
+                d2d_context,
+                swap_chain,
+                dcomp_device,
+                _dcomp_target: dcomp_target,
+                _dcomp_visual: dcomp_visual,
+            });
+
+            render_topbar_frame(&state)?;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+            let _ = SetTimer(hwnd, TIMER_FULLSCREEN_SANITY, 1000, None);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+            Ok(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for D2dTopBarWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_FULLSCREEN_SANITY);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+unsafe fn init_topbar_d2d(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+) -> Result<(
+    ID2D1DeviceContext,
+    IDXGISwapChain1,
+    IDCompositionDevice,
+    IDCompositionTarget,
+    IDCompositionVisual,
+)> {
+    let mut d3d_device: Option<ID3D11Device> = None;
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut d3d_device),
+        None,
+        None,
+    )?;
+    let d3d_device = d3d_device.unwrap();
+    let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+
+    let d2d_factory: ID2D1Factory1 =
+        D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+    let d2d_device: ID2D1Device = d2d_factory.CreateDevice(&dxgi_device)?;
+    let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+    d2d_context.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+
+    let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()?;
+    let desc = DXGI_SWAP_CHAIN_DESC1 {
+        Width: width.max(1),
+        Height: height.max(1),
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+        BufferCount: 2,
+        Scaling: DXGI_SCALING_STRETCH,
+        SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+        ..Default::default()
+    };
+    let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
+    bind_swap_chain_target(&d2d_context, &swap_chain, dpi_scale)?;
+
+    let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
+    let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+    let dcomp_visual = dcomp_device.CreateVisual()?;
+    dcomp_visual.SetContent(&swap_chain)?;
+    dcomp_target.SetRoot(&dcomp_visual)?;
+    dcomp_device.Commit()?;
+
+    Ok((
+        d2d_context,
+        swap_chain,
+        dcomp_device,
+        dcomp_target,
+        dcomp_visual,
+    ))
+}
+
+unsafe fn bind_swap_chain_target(
+    d2d_context: &ID2D1DeviceContext,
+    swap_chain: &IDXGISwapChain1,
+    dpi_scale: f32,
+) -> Result<()> {
+    let surface: IDXGISurface = swap_chain.GetBuffer(0)?;
+    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0 * dpi_scale,
+        dpiY: 96.0 * dpi_scale,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        ..Default::default()
+    };
+    let target_bitmap = d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))?;
+    d2d_context.SetTarget(&target_bitmap);
+    d2d_context.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+    Ok(())
+}
+
+unsafe fn resize_topbar_if_needed(state: &mut TopBarWindowState, new_w: i32, new_h: i32) -> Result<()> {
+    let w = new_w.max(1);
+    let h = new_h.max(1);
+    if w == state.width_px && h == state.height_px {
+        return Ok(());
+    }
+    state.width_px = w;
+    state.height_px = h;
+    state.d2d_context.SetTarget(None);
+    state.swap_chain.ResizeBuffers(
+        2,
+        w as u32,
+        h as u32,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_SWAP_CHAIN_FLAG(0),
+    )?;
+    let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+    bind_swap_chain_target(&state.d2d_context, &state.swap_chain, dpi_scale)?;
+    Ok(())
+}
+
+unsafe fn render_topbar_frame(state: &TopBarWindowState) -> Result<()> {
+    let ctx = &state.d2d_context;
+    let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+    let w = state.width_px as f32 / dpi_scale;
+    let h = state.height_px as f32 / dpi_scale;
+
+    ctx.BeginDraw();
+    ctx.Clear(Some(&D2D1_COLOR_F {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.0,
+    }));
+
+    let alpha = state.settings.opacity.clamp(0.55, 0.96) as f32;
+    let bg_color = if state.settings.dark_mode {
+        D2D1_COLOR_F {
+            r: 0.06 * alpha,
+            g: 0.08 * alpha,
+            b: 0.12 * alpha,
+            a: alpha * 0.88,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.95 * alpha,
+            g: 0.96 * alpha,
+            b: 0.98 * alpha,
+            a: alpha * 0.90,
+        }
+    };
+    let hairline_color = if state.settings.dark_mode {
+        D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.14,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.08,
+            g: 0.10,
+            b: 0.14,
+            a: 0.14,
+        }
+    };
+    let accent_color = D2D1_COLOR_F {
+        r: 0.28,
+        g: 0.56,
+        b: 0.98,
+        a: 0.92,
+    };
+
+    let bg_brush = ctx.CreateSolidColorBrush(&bg_color, None)?;
+    let hairline_brush = ctx.CreateSolidColorBrush(&hairline_color, None)?;
+    let accent_brush = ctx.CreateSolidColorBrush(&accent_color, None)?;
+
+    ctx.FillRectangle(
+        &D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: w,
+            bottom: h,
+        },
+        &bg_brush,
+    );
+    ctx.FillRectangle(
+        &D2D_RECT_F {
+            left: 0.0,
+            top: (h - 1.0).max(0.0),
+            right: w,
+            bottom: h,
+        },
+        &hairline_brush,
+    );
+
+    // Subtiele macOS-stijl statuspillen links en rechts
+    let left_pill = D2D1_ROUNDED_RECT {
+        rect: D2D_RECT_F {
+            left: 14.0,
+            top: (h - 10.0) * 0.5,
+            right: 24.0,
+            bottom: (h + 10.0) * 0.5,
+        },
+        radiusX: 5.0,
+        radiusY: 5.0,
+    };
+    ctx.FillRoundedRectangle(&left_pill, &accent_brush);
+
+    ctx.EndDraw(None, None)?;
+    state.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+    state.dcomp_device.Commit()?;
+    Ok(())
+}
+
+unsafe fn set_fullscreen_hidden(hwnd: HWND, state: &mut TopBarWindowState, hide: bool) {
+    if state.fullscreen_hidden == hide {
+        return;
+    }
+    state.fullscreen_hidden = hide;
+
+    // Belangrijk: roep hier GEEN ABM_REMOVE aan zodat gemaximaliseerde achtergrondvensters
+    // niet verspringen tijdens fullscreen video of games.
+    if hide {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if let Some(ref appbar) = state.appbar {
+            let rc = appbar.last_rect();
+            let width = (rc.right - rc.left).max(1);
+            let height = (rc.bottom - rc.top).max(1);
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, rc.left, rc.top, width, height, SWP_NOACTIVATE);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+        let _ = render_topbar_frame(state);
+    }
+}
+
+unsafe fn refresh_topbar_layout(hwnd: HWND, state: &mut TopBarWindowState) {
+    let monitors = enumerate_monitors();
+    if let Some(updated) = monitors
+        .into_iter()
+        .find(|m| m.device_name.eq_ignore_ascii_case(&state.monitor.device_name))
+    {
+        state.monitor = updated;
+    }
+
+    if let Some(ref mut appbar) = state.appbar {
+        let rc = appbar.update_position(&state.monitor, TOP_BAR_HEIGHT_DIP);
+        let new_w = (rc.right - rc.left).max(1);
+        let new_h = (rc.bottom - rc.top).max(1);
+        let _ = resize_topbar_if_needed(state, new_w, new_h);
+    }
+    if state.fullscreen_hidden {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    } else {
+        let _ = render_topbar_frame(state);
+    }
+}
+
+unsafe extern "system" fn topbar_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut TopBarWindowState;
+
+    if !ptr.is_null() {
+        let state = &mut *ptr;
+        let appbar_msg = state.appbar.as_ref().map(|ab| ab.callback_msg());
+        if appbar_msg == Some(msg) {
+            match wparam.0 as u32 {
+                ABN_POSCHANGED => {
+                    refresh_topbar_layout(hwnd, state);
+                }
+                ABN_FULLSCREENAPP => {
+                    let entering = lparam.0 != 0;
+                    let hide = if entering {
+                        is_fullscreen_window_on_monitor(hwnd, &state.monitor)
+                    } else {
+                        false
+                    };
+                    set_fullscreen_hidden(hwnd, state, hide);
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+    }
+
+    match msg {
+        WM_TIMER if !ptr.is_null() && wparam.0 == TIMER_FULLSCREEN_SANITY => {
+            let state = &mut *ptr;
+            let fs_active = is_fullscreen_window_on_monitor(hwnd, &state.monitor);
+            if fs_active != state.fullscreen_hidden {
+                set_fullscreen_hidden(hwnd, state, fs_active);
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED | WM_DISPLAYCHANGE if !ptr.is_null() => {
+            let state = &mut *ptr;
+            refresh_topbar_layout(hwnd, state);
+            return LRESULT(0);
+        }
+        WM_PAINT if !ptr.is_null() => {
+            let state = &*ptr;
+            let _ = render_topbar_frame(state);
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                drop(Box::from_raw(ptr));
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 `,

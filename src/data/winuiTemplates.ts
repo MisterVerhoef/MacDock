@@ -1806,9 +1806,13 @@ ${seededPinsNativeCSharp}
             int topInsetPx = (int)Math.Round(Math.Max(0.0, topBarHeightDip) * dpiFactor);
 
             int areaLeft = useFullBounds ? monitor.BoundsLeftPx : monitor.WorkLeftPx;
-            int areaTop = (useFullBounds ? monitor.BoundsTopPx : monitor.WorkTopPx) + topInsetPx;
+            int baseTop = useFullBounds ? monitor.BoundsTopPx : monitor.WorkTopPx;
+            int baseBottom = useFullBounds
+                ? (monitor.BoundsTopPx + monitor.BoundsHeightPx)
+                : (monitor.WorkTopPx + monitor.WorkHeightPx);
+            int areaTop = Math.Max(baseTop, monitor.BoundsTopPx + topInsetPx);
             int areaWidth = useFullBounds ? monitor.BoundsWidthPx : monitor.WorkWidthPx;
-            int areaHeight = Math.Max(200, (useFullBounds ? monitor.BoundsHeightPx : monitor.WorkHeightPx) - topInsetPx);
+            int areaHeight = Math.Max(200, baseBottom - areaTop);
 
             int targetX;
             int targetY;
@@ -6429,8 +6433,26 @@ ${seededPinsNativeCSharp}
     {
         public const double TopBarHeightDip = 30.0;
         private const int WM_DPICHANGED = 0x02E0;
+        private const int WM_DISPLAYCHANGE = 0x007E;
         private const int GWL_EXSTYLE = -20;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const uint ABM_NEW = 0x00000000;
+        private const uint ABM_REMOVE = 0x00000001;
+        private const uint ABM_QUERYPOS = 0x00000002;
+        private const uint ABM_SETPOS = 0x00000003;
+        private const uint ABE_TOP = 1;
+        private const int ABN_POSCHANGED = 0x00000001;
+        private const int ABN_FULLSCREENAPP = 0x00000002;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const int SW_HIDE = 0;
+        private const int SW_SHOWNOACTIVATE = 4;
+        private const uint MONITOR_DEFAULTTONEAREST = 2;
+        private static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        private static readonly object AppBarRegistryLock = new object();
+        private static readonly List<IntPtr> RegisteredAppBarHandles = new List<IntPtr>();
 
         private const string WifiIconPathData =
             "M12,21L15.6,16.2C14.6,15.45 13.35,15 12,15C10.65,15 9.4,15.45 8.4,16.2L12,21M12,3C7.95,3 4.21,4.34 1.2,6.6L3,9C5.5,7.12 8.62,6 12,6C15.38,6 18.5,7.12 21,9L22.8,6.6C19.79,4.34 16.05,3 12,3M12,9C9.3,9 6.81,9.89 4.8,11.4L6.6,13.8C8.1,12.67 9.97,12 12,12C14.03,12 15.9,12.67 17.4,13.8L19.2,11.4C17.19,9.89 14.7,9 12,9Z";
@@ -6461,6 +6483,11 @@ ${seededPinsNativeCSharp}
         private TextBlock _batteryText;
         private Border _batteryFill;
         private string _lastActiveApp = "Bureaublad";
+        private uint _appBarCallbackMsg;
+        private bool _appBarRegistered;
+        private bool _isUpdatingAppBar;
+        private bool _hiddenForFullscreen;
+        private IntPtr _appBarHwnd = IntPtr.Zero;
 
         public TopMenuBarWindow(
             DockSettings settings,
@@ -6527,7 +6554,11 @@ ${seededPinsNativeCSharp}
                 PositionOnScreen();
             };
 
-            Closed += delegate(object s, EventArgs args) { _clockTimer.Stop(); };
+            Closed += delegate(object s, EventArgs args)
+            {
+                _clockTimer.Stop();
+                UnregisterAppBar();
+            };
         }
 
         protected override void OnSourceInitialized(EventArgs e)
@@ -6544,15 +6575,209 @@ ${seededPinsNativeCSharp}
             {
                 source.AddHook(WndProc);
             }
+            RegisterAppBar();
         }
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (msg == WM_DPICHANGED)
+            if (_appBarCallbackMsg != 0 && (uint)msg == _appBarCallbackMsg)
+            {
+                int notification = wParam.ToInt32();
+                if (notification == ABN_POSCHANGED)
+                {
+                    Dispatcher.BeginInvoke(new Action(PositionOnScreen), DispatcherPriority.Render);
+                }
+                else if (notification == ABN_FULLSCREENAPP)
+                {
+                    bool entering = lParam != IntPtr.Zero;
+                    Dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        HandleFullscreenNotification(entering);
+                    }), DispatcherPriority.Send);
+                }
+                return IntPtr.Zero;
+            }
+            if (msg == WM_DPICHANGED || msg == WM_DISPLAYCHANGE)
             {
                 Dispatcher.BeginInvoke(new Action(PositionOnScreen), DispatcherPriority.Render);
             }
             return IntPtr.Zero;
+        }
+
+        private void RegisterAppBar()
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero || _appBarRegistered) return;
+
+            try
+            {
+                if (_appBarCallbackMsg == 0)
+                {
+                    _appBarCallbackMsg = RegisterWindowMessage("MacDock_TopBar_AppBarMsg");
+                }
+
+                APPBARDATA abd = new APPBARDATA();
+                abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                abd.hWnd = hwnd;
+                abd.uCallbackMessage = _appBarCallbackMsg;
+
+                UIntPtr res = SHAppBarMessage(ABM_NEW, ref abd);
+                if (res != UIntPtr.Zero)
+                {
+                    _appBarRegistered = true;
+                    _appBarHwnd = hwnd;
+                    lock (AppBarRegistryLock)
+                    {
+                        if (!RegisteredAppBarHandles.Contains(hwnd))
+                        {
+                            RegisteredAppBarHandles.Add(hwnd);
+                        }
+                    }
+                    PositionOnScreen();
+                }
+            }
+            catch
+            {
+                _appBarRegistered = false;
+            }
+        }
+
+        public void UnregisterAppBar()
+        {
+            if (!_appBarRegistered || _appBarHwnd == IntPtr.Zero) return;
+            IntPtr hwnd = _appBarHwnd;
+            _appBarRegistered = false;
+            _appBarHwnd = IntPtr.Zero;
+            RemoveAppBarHandleSafe(hwnd);
+        }
+
+        private static void RemoveAppBarHandleSafe(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                APPBARDATA abd = new APPBARDATA();
+                abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                abd.hWnd = hwnd;
+                SHAppBarMessage(ABM_REMOVE, ref abd);
+            }
+            catch
+            {
+                // Ignore if window handle is already destroyed
+            }
+            lock (AppBarRegistryLock)
+            {
+                RegisteredAppBarHandles.Remove(hwnd);
+            }
+        }
+
+        public static void UnregisterAllAppBarsSafe()
+        {
+            List<IntPtr> snapshot;
+            lock (AppBarRegistryLock)
+            {
+                snapshot = new List<IntPtr>(RegisteredAppBarHandles);
+                RegisteredAppBarHandles.Clear();
+            }
+            foreach (IntPtr hwnd in snapshot)
+            {
+                try
+                {
+                    APPBARDATA abd = new APPBARDATA();
+                    abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                    abd.hWnd = hwnd;
+                    SHAppBarMessage(ABM_REMOVE, ref abd);
+                }
+                catch
+                {
+                    // Ignore best-effort failsafe cleanup
+                }
+            }
+        }
+
+        private void HandleFullscreenNotification(bool entering)
+        {
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            if (!entering)
+            {
+                SetFullscreenHidden(false);
+                return;
+            }
+
+            MonitorDescriptor monitor = _monitorService.ResolveTargetMonitor(_targetMonitorDeviceName);
+            if (IsFullscreenWindowOnThisMonitor(hwnd, monitor))
+            {
+                SetFullscreenHidden(true);
+            }
+        }
+
+        private void SetFullscreenHidden(bool hidden)
+        {
+            if (_hiddenForFullscreen == hidden) return;
+            _hiddenForFullscreen = hidden;
+
+            IntPtr hwnd = new WindowInteropHelper(this).Handle;
+            if (hwnd == IntPtr.Zero) return;
+
+            if (hidden)
+            {
+                Topmost = false;
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            else
+            {
+                Topmost = true;
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+
+        private static bool IsFullscreenWindowOnThisMonitor(IntPtr topBarHwnd, MonitorDescriptor monitor)
+        {
+            if (topBarHwnd == IntPtr.Zero || monitor == null) return false;
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero || fg == topBarHwnd) return false;
+
+                uint fgPid;
+                GetWindowThreadProcessId(fg, out fgPid);
+                if (fgPid == (uint)Process.GetCurrentProcess().Id) return false;
+
+                StringBuilder cls = new StringBuilder(128);
+                GetClassName(fg, cls, cls.Capacity);
+                string clsName = cls.ToString();
+                if (string.Equals(clsName, "Progman", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(clsName, "WorkerW", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(clsName, "Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(clsName, "Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                IntPtr fgMon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+                IntPtr barMon = MonitorFromWindow(topBarHwnd, MONITOR_DEFAULTTONEAREST);
+                if (fgMon == IntPtr.Zero || barMon == IntPtr.Zero || fgMon != barMon)
+                {
+                    return false;
+                }
+
+                APPBAR_RECT fgRect;
+                if (!GetWindowRect(fg, out fgRect)) return false;
+
+                int right = monitor.BoundsLeftPx + monitor.BoundsWidthPx;
+                int bottom = monitor.BoundsTopPx + monitor.BoundsHeightPx;
+                return fgRect.Left <= monitor.BoundsLeftPx + 2 &&
+                       fgRect.Top <= monitor.BoundsTopPx + 2 &&
+                       fgRect.Right >= right - 2 &&
+                       fgRect.Bottom >= bottom - 2;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         public void ApplyExternalSettings(DockSettings updated)
@@ -6565,10 +6790,54 @@ ${seededPinsNativeCSharp}
 
         public void PositionOnScreen()
         {
+            if (_isUpdatingAppBar) return;
             IntPtr hwnd = new WindowInteropHelper(this).Handle;
             if (hwnd == IntPtr.Zero) return;
-            MonitorDescriptor monitor = _monitorService.ResolveTargetMonitor(_targetMonitorDeviceName);
-            _monitorService.PositionTopBarOnMonitor(hwnd, monitor, TopBarHeightDip);
+
+            _isUpdatingAppBar = true;
+            try
+            {
+                MonitorDescriptor monitor = _monitorService.ResolveTargetMonitor(_targetMonitorDeviceName);
+                double dpiFactor = Math.Max(1.0, monitor.DpiScalePercent / 100.0);
+                int barHeightPx = Math.Max(26, (int)Math.Round(TopBarHeightDip * dpiFactor));
+
+                if (_appBarRegistered)
+                {
+                    APPBARDATA abd = new APPBARDATA();
+                    abd.cbSize = Marshal.SizeOf(typeof(APPBARDATA));
+                    abd.hWnd = hwnd;
+                    abd.uEdge = ABE_TOP;
+                    abd.rc.Left = monitor.BoundsLeftPx;
+                    abd.rc.Top = monitor.BoundsTopPx;
+                    abd.rc.Right = monitor.BoundsLeftPx + monitor.BoundsWidthPx;
+                    abd.rc.Bottom = monitor.BoundsTopPx + barHeightPx;
+
+                    SHAppBarMessage(ABM_QUERYPOS, ref abd);
+                    abd.rc.Left = monitor.BoundsLeftPx;
+                    abd.rc.Right = monitor.BoundsLeftPx + monitor.BoundsWidthPx;
+                    abd.rc.Bottom = abd.rc.Top + barHeightPx;
+                    SHAppBarMessage(ABM_SETPOS, ref abd);
+
+                    int widthPx = Math.Max(1, abd.rc.Right - abd.rc.Left);
+                    int heightPx = Math.Max(1, abd.rc.Bottom - abd.rc.Top);
+                    SetWindowPos(
+                        hwnd,
+                        _hiddenForFullscreen ? HWND_BOTTOM : HWND_TOPMOST,
+                        abd.rc.Left,
+                        abd.rc.Top,
+                        widthPx,
+                        heightPx,
+                        SWP_NOACTIVATE);
+                }
+                else
+                {
+                    _monitorService.PositionTopBarOnMonitor(hwnd, monitor, TopBarHeightDip);
+                }
+            }
+            finally
+            {
+                _isUpdatingAppBar = false;
+            }
         }
 
         private void RebuildBarVisual()
@@ -6788,6 +7057,17 @@ ${seededPinsNativeCSharp}
 
         private void RefreshLiveIndicators()
         {
+            IntPtr barHwnd = new WindowInteropHelper(this).Handle;
+            if (barHwnd != IntPtr.Zero)
+            {
+                MonitorDescriptor monitor = _monitorService.ResolveTargetMonitor(_targetMonitorDeviceName);
+                bool fsNow = IsFullscreenWindowOnThisMonitor(barHwnd, monitor);
+                if (fsNow != _hiddenForFullscreen)
+                {
+                    SetFullscreenHidden(fsNow);
+                }
+            }
+
             if (_clockText != null)
             {
                 DateTime now = DateTime.Now;
@@ -6928,11 +7208,58 @@ ${seededPinsNativeCSharp}
             return pill;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        private struct APPBAR_RECT
+        {
+            public int Left;
+            public int Top;
+            public int Right;
+            public int Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct APPBARDATA
+        {
+            public int cbSize;
+            public IntPtr hWnd;
+            public uint uCallbackMessage;
+            public uint uEdge;
+            public APPBAR_RECT rc;
+            public IntPtr lParam;
+        }
+
+        [DllImport("shell32.dll", CallingConvention = CallingConvention.StdCall)]
+        private static extern UIntPtr SHAppBarMessage(uint dwMessage, ref APPBARDATA pData);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll")]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out APPBAR_RECT lpRect);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     }
 
     public sealed class MainWindow : Window
@@ -8924,16 +9251,19 @@ ${seededPinsNativeCSharp}
 
         private static void OnProcessExitOrCrash(object sender, EventArgs e)
         {
+            TopMenuBarWindow.UnregisterAllAppBarsSafe();
             TaskbarController.RestoreAllTaskbarsSafe();
         }
 
         private static void OnUnhandledException(object sender, UnhandledExceptionEventArgs e)
         {
+            TopMenuBarWindow.UnregisterAllAppBarsSafe();
             TaskbarController.RestoreAllTaskbarsSafe();
         }
 
         private void OnSessionEnding(object sender, SessionEndingEventArgs e)
         {
+            TopMenuBarWindow.UnregisterAllAppBarsSafe();
             TaskbarController.RestoreAllTaskbarsSafe();
         }
 
@@ -9372,9 +9702,11 @@ ${seededPinsNativeCSharp}
             List<TopMenuBarWindow> existingBars = new List<TopMenuBarWindow>(_topBarWindows);
             foreach (TopMenuBarWindow bar in existingBars)
             {
+                bar.UnregisterAppBar();
                 bar.Close();
             }
             _topBarWindows.Clear();
+            TopMenuBarWindow.UnregisterAllAppBarsSafe();
 
             List<MainWindow> existing = new List<MainWindow>(_dockWindows);
             foreach (MainWindow win in existing)
@@ -9409,6 +9741,7 @@ ${seededPinsNativeCSharp}
             }
             finally
             {
+                TopMenuBarWindow.UnregisterAllAppBarsSafe();
                 TaskbarController.RestoreAllTaskbarsSafe();
             }
         }

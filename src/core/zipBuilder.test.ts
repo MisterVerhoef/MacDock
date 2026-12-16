@@ -163,8 +163,17 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
       nativeCs.content.includes('OpenQuickSettings') &&
       nativeCs.content.includes('OpenNotificationCenter') &&
       nativeCs.content.includes('nl-NL') &&
-      nativeCs.content.includes('PowerStatus'),
-    'MacDockNative.cs must include macOS Tahoe Liquid Glass TopMenuBarWindow with active app, Quick Settings, battery, and Dutch clock',
+      nativeCs.content.includes('PowerStatus') &&
+      nativeCs.content.includes('SHAppBarMessage') &&
+      nativeCs.content.includes('ABM_NEW') &&
+      nativeCs.content.includes('ABM_QUERYPOS') &&
+      nativeCs.content.includes('ABM_SETPOS') &&
+      nativeCs.content.includes('ABM_REMOVE') &&
+      nativeCs.content.includes('ABE_TOP') &&
+      nativeCs.content.includes('ABN_FULLSCREENAPP') &&
+      nativeCs.content.includes('IsFullscreenWindowOnThisMonitor') &&
+      nativeCs.content.includes('UnregisterAllAppBarsSafe'),
+    'MacDockNative.cs must include macOS Tahoe Liquid Glass TopMenuBarWindow with Windows AppBar reservation, fullscreen auto-hide, and safe cleanup',
   );
   assert.ok(
     nativeCs.content.includes('CreateStartIconVisual') &&
@@ -271,11 +280,13 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'src/settings.rs',
     'src/dock_engine.rs',
     'src/win32/mod.rs',
+    'src/win32/appbar.rs',
     'src/win32/taskbar.rs',
     'src/win32/monitors.rs',
     'src/win32/shell_overlay.rs',
     'src/render/mod.rs',
     'src/render/d2d_dock.rs',
+    'src/render/d2d_topbar.rs',
     '.github/workflows/build-windows.yml',
     'Herstel-Windows-Taakbalk.bat',
   ];
@@ -311,6 +322,23 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       d2dDock.includes('is_windows_shell_overlay_active') &&
       d2dDock.includes('KillTimer'),
     'd2d_dock.rs must use Direct2D + DirectComposition, DXGI_PRESENT(0), shell-overlay ducking, and idle timer cleanup',
+  );
+
+  const rustAppbar = rustFiles.find((f) => f.path === 'src/win32/appbar.rs')!.content;
+  const rustTopbar = rustFiles.find((f) => f.path === 'src/render/d2d_topbar.rs')!.content;
+  assert.ok(
+    rustAppbar.includes('SHAppBarMessage') &&
+      rustAppbar.includes('ABM_NEW') &&
+      rustAppbar.includes('ABM_QUERYPOS') &&
+      rustAppbar.includes('ABM_SETPOS') &&
+      rustAppbar.includes('ABM_REMOVE') &&
+      rustAppbar.includes('ABE_TOP') &&
+      rustAppbar.includes('unregister_all_appbars_safe') &&
+      rustAppbar.includes('is_fullscreen_window_on_monitor') &&
+      rustTopbar.includes('ABN_FULLSCREENAPP') &&
+      rustTopbar.includes('ABN_POSCHANGED') &&
+      rustTopbar.includes('D2dTopBarWindow'),
+    'Rust project must include Windows AppBar reservation, fullscreen auto-hide, and safe cleanup',
   );
 
   const workflow = rustFiles.find((f) => f.path === '.github/workflows/build-windows.yml')!.content;
@@ -467,7 +495,9 @@ test('GitHub Actions workflows and export script build C# and Rust .exe with Art
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', 'Herstel-Windows-Taakbalk.bat')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'csharp', '.github', 'workflows', 'build-windows.yml')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'Cargo.toml')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'src', 'win32', 'appbar.rs')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'src', 'render', 'd2d_dock.rs')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'src', 'render', 'd2d_topbar.rs')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'Herstel-Windows-Taakbalk.bat')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', '.github', 'workflows', 'build-windows.yml')));
   } finally {
