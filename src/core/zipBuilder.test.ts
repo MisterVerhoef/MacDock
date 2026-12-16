@@ -279,15 +279,21 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'src/main.rs',
     'src/settings.rs',
     'src/dock_engine.rs',
+    'src/state.rs',
     'src/win32/mod.rs',
     'src/win32/appbar.rs',
+    'src/win32/backdrop.rs',
     'src/win32/shell_launch.rs',
+    'src/win32/system_services.rs',
     'src/win32/taskbar.rs',
     'src/win32/monitors.rs',
     'src/win32/shell_overlay.rs',
     'src/render/mod.rs',
+    'src/render/glass.rs',
     'src/render/d2d_dock.rs',
     'src/render/d2d_topbar.rs',
+    'src/render/d2d_settings.rs',
+    'src/render/d2d_popovers.rs',
     '.github/workflows/build-windows.yml',
     'Herstel-Windows-Taakbalk.bat',
   ];
@@ -303,9 +309,13 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     cargoToml.includes('"Foundation_Numerics"') &&
       cargoToml.includes('Win32_Graphics_Direct2D') &&
       cargoToml.includes('Win32_Graphics_DirectComposition') &&
+      cargoToml.includes('Win32_Graphics_Dwm') &&
       cargoToml.includes('Win32_Graphics_Imaging') &&
+      cargoToml.includes('Win32_System_Power') &&
+      cargoToml.includes('Win32_System_Registry') &&
+      cargoToml.includes('Win32_UI_Controls_Dialogs') &&
       cargoToml.includes('panic = "unwind"'),
-    'Cargo.toml must enable Foundation_Numerics, Direct2D/DirectComposition, WIC Imaging, and unwind panic safety',
+    'Cargo.toml must enable Direct2D/DirectComposition, DWM, WIC Imaging, Power, Registry, Dialogs, and unwind panic safety',
   );
 
   const buildRs = rustFiles.find((f) => f.path === 'build.rs')!.content;
@@ -314,22 +324,52 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'build.rs must resolve app.manifest via CARGO_MANIFEST_DIR for MSVC linker safety',
   );
 
+  const backdropRs = rustFiles.find((f) => f.path === 'src/win32/backdrop.rs')!.content;
+  const glassRs = rustFiles.find((f) => f.path === 'src/render/glass.rs')!.content;
   const d2dDock = rustFiles.find((f) => f.path === 'src/render/d2d_dock.rs')!.content;
+  const d2dSettings = rustFiles.find((f) => f.path === 'src/render/d2d_settings.rs')!.content;
+  const d2dPopovers = rustFiles.find((f) => f.path === 'src/render/d2d_popovers.rs')!.content;
   assert.ok(
-    d2dDock.includes('DCompositionCreateDevice') &&
-      d2dDock.includes('D2D1CreateFactory') &&
-      d2dDock.includes('WS_EX_NOREDIRECTIONBITMAP') &&
-      d2dDock.includes('DXGI_PRESENT(0)') &&
-      !d2dDock.includes('Present(1, 0)') &&
+    backdropRs.includes('DWMSBT_TRANSIENTWINDOW') &&
+      backdropRs.includes('DwmExtendFrameIntoClientArea') &&
+      backdropRs.includes('SetWindowCompositionAttribute') &&
+      glassRs.includes('DCompositionCreateDevice') &&
+      glassRs.includes('D2D1CreateFactory') &&
+      glassRs.includes('draw_liquid_glass_panel') &&
+      glassRs.includes('CreateLinearGradientBrush') &&
+      glassRs.includes('draw_mini_dock_preview'),
+    'Rust project must implement real Windows 11 DWM Acrylic blur + Direct2D Tahoe Liquid Glass specular rendering',
+  );
+  assert.ok(
+    d2dDock.includes('WS_EX_NOREDIRECTIONBITMAP') &&
+      d2dDock.includes('apply_window_backdrop') &&
       d2dDock.includes('is_windows_shell_overlay_active') &&
-      d2dDock.includes('KillTimer') &&
       d2dDock.includes('ValidateRect') &&
       d2dDock.includes('WM_SETCURSOR') &&
       d2dDock.includes('WM_LBUTTONUP') &&
       d2dDock.includes('WM_RBUTTONUP') &&
+      d2dDock.includes('WM_DROPFILES') &&
+      d2dDock.includes('DragAcceptFiles') &&
       d2dDock.includes('extract_icon_bitmap') &&
+      d2dDock.includes('open_settings_window') &&
+      d2dDock.includes('open_app_picker_window') &&
+      d2dDock.includes('toggle_start_menu_window') &&
       d2dDock.includes('TrackPopupMenu'),
-    'd2d_dock.rs must use Direct2D + DirectComposition, real icon extraction, interactive mouse/menu handlers, and WM_PAINT validation',
+    'd2d_dock.rs must include Acrylic Liquid Glass, icon extraction, drag-and-drop, Start Menu, App Picker, Settings button, and context menu',
+  );
+  assert.ok(
+    d2dSettings.includes('TahoeSettingsWindow') &&
+      d2dSettings.includes('Stijl & Glas') &&
+      d2dSettings.includes('Vorm & Iconen') &&
+      d2dSettings.includes('Beeldschermen') &&
+      d2dSettings.includes('Taakbalk & Apps') &&
+      d2dSettings.includes('draw_mini_dock_preview') &&
+      d2dSettings.includes('draw_slider_bar') &&
+      d2dSettings.includes('draw_toggle_switch') &&
+      d2dPopovers.includes('MacDockStartMenuWindow') &&
+      d2dPopovers.includes('AppPickerWindow') &&
+      d2dPopovers.includes('DockTooltipWindow'),
+    'Rust project must include full Tahoe Settings Window, floating Start Menu, App Picker modal, and Dock Tooltip pill',
   );
 
   const rustAppbar = rustFiles.find((f) => f.path === 'src/win32/appbar.rs')!.content;
@@ -345,11 +385,12 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       rustAppbar.includes('is_fullscreen_window_on_monitor') &&
       rustTopbar.includes('ABN_FULLSCREENAPP') &&
       rustTopbar.includes('ABN_POSCHANGED') &&
-      rustTopbar.includes('DWriteCreateFactory') &&
+      rustTopbar.includes('apply_window_backdrop') &&
+      rustTopbar.includes('query_battery_status') &&
       rustTopbar.includes('format_dutch_clock_now') &&
       rustTopbar.includes('ValidateRect') &&
       rustTopbar.includes('D2dTopBarWindow'),
-    'Rust project must include Windows AppBar reservation, fullscreen auto-hide, DirectWrite top bar clock, and safe cleanup',
+    'Rust project must include Windows AppBar reservation, fullscreen auto-hide, Acrylic Liquid Glass top bar with battery & clock, and safe cleanup',
   );
 
   const workflow = rustFiles.find((f) => f.path === '.github/workflows/build-windows.yml')!.content;
