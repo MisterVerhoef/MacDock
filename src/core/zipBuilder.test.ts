@@ -281,6 +281,7 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'src/dock_engine.rs',
     'src/win32/mod.rs',
     'src/win32/appbar.rs',
+    'src/win32/shell_launch.rs',
     'src/win32/taskbar.rs',
     'src/win32/monitors.rs',
     'src/win32/shell_overlay.rs',
@@ -302,8 +303,9 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     cargoToml.includes('"Foundation_Numerics"') &&
       cargoToml.includes('Win32_Graphics_Direct2D') &&
       cargoToml.includes('Win32_Graphics_DirectComposition') &&
+      cargoToml.includes('Win32_Graphics_Imaging') &&
       cargoToml.includes('panic = "unwind"'),
-    'Cargo.toml must enable Foundation_Numerics, Direct2D/DirectComposition, and unwind panic safety',
+    'Cargo.toml must enable Foundation_Numerics, Direct2D/DirectComposition, WIC Imaging, and unwind panic safety',
   );
 
   const buildRs = rustFiles.find((f) => f.path === 'build.rs')!.content;
@@ -320,8 +322,14 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       d2dDock.includes('DXGI_PRESENT(0)') &&
       !d2dDock.includes('Present(1, 0)') &&
       d2dDock.includes('is_windows_shell_overlay_active') &&
-      d2dDock.includes('KillTimer'),
-    'd2d_dock.rs must use Direct2D + DirectComposition, DXGI_PRESENT(0), shell-overlay ducking, and idle timer cleanup',
+      d2dDock.includes('KillTimer') &&
+      d2dDock.includes('ValidateRect') &&
+      d2dDock.includes('WM_SETCURSOR') &&
+      d2dDock.includes('WM_LBUTTONUP') &&
+      d2dDock.includes('WM_RBUTTONUP') &&
+      d2dDock.includes('extract_icon_bitmap') &&
+      d2dDock.includes('TrackPopupMenu'),
+    'd2d_dock.rs must use Direct2D + DirectComposition, real icon extraction, interactive mouse/menu handlers, and WM_PAINT validation',
   );
 
   const rustAppbar = rustFiles.find((f) => f.path === 'src/win32/appbar.rs')!.content;
@@ -337,8 +345,11 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       rustAppbar.includes('is_fullscreen_window_on_monitor') &&
       rustTopbar.includes('ABN_FULLSCREENAPP') &&
       rustTopbar.includes('ABN_POSCHANGED') &&
+      rustTopbar.includes('DWriteCreateFactory') &&
+      rustTopbar.includes('format_dutch_clock_now') &&
+      rustTopbar.includes('ValidateRect') &&
       rustTopbar.includes('D2dTopBarWindow'),
-    'Rust project must include Windows AppBar reservation, fullscreen auto-hide, and safe cleanup',
+    'Rust project must include Windows AppBar reservation, fullscreen auto-hide, DirectWrite top bar clock, and safe cleanup',
   );
 
   const workflow = rustFiles.find((f) => f.path === '.github/workflows/build-windows.yml')!.content;

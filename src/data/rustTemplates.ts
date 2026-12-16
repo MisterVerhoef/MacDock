@@ -111,9 +111,13 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Environment",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
@@ -246,14 +250,15 @@ fn run_windows_app() -> windows::core::Result<()> {
         .find(|m| m.device_name.eq_ignore_ascii_case(&target_monitor.device_name))
         .unwrap_or(target_monitor);
 
-    let _dock_window = D2dDockWindow::create(app_settings, dock_monitor)?;
+    let dock_window = D2dDockWindow::create(app_settings, dock_monitor)?;
 
     unsafe {
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        drop(dock_window);
         drop(_topbar_window);
         unregister_all_appbars_safe();
         CoUninitialize();
@@ -284,13 +289,13 @@ fn main() {
       path: 'src/settings.rs',
       language: 'rust',
       summary: '1-op-1 compatibele serde_json instellingen met %LocalAppData%\\MacDock\\settings.json',
-      content: `use serde::{Deserialize, Serialize};
+      content: `use serde::{Deserialize, Deserializer, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
 pub const MACOS_MIN_FLOATING_EDGE_OFFSET: f64 = 12.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum DockPlacement {
     Bottom = 0,
     Left = 1,
@@ -300,6 +305,45 @@ pub enum DockPlacement {
 impl Default for DockPlacement {
     fn default() -> Self {
         Self::Bottom
+    }
+}
+
+impl<'de> Deserialize<'de> for DockPlacement {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct PlacementVisitor;
+        impl<'de> serde::de::Visitor<'de> for PlacementVisitor {
+            type Value = DockPlacement;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("0/1/2 or Bottom/Left/Right")
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(match v {
+                    1 => DockPlacement::Left,
+                    2 => DockPlacement::Right,
+                    _ => DockPlacement::Bottom,
+                })
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                self.visit_i64(v as i64)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+                if v.eq_ignore_ascii_case("Left") {
+                    Ok(DockPlacement::Left)
+                } else if v.eq_ignore_ascii_case("Right") {
+                    Ok(DockPlacement::Right)
+                } else {
+                    Ok(DockPlacement::Bottom)
+                }
+            }
+        }
+        deserializer.deserialize_any(PlacementVisitor)
     }
 }
 
@@ -438,15 +482,23 @@ impl DockSettingsStore {
         }
     }
 
+    pub fn settings_path(&self) -> &PathBuf {
+        &self.path
+    }
+
     pub fn default_settings(&self) -> DockSettings {
         DockSettings::default().sanitize()
     }
 
     pub fn load_or_create_default(&self) -> DockSettings {
-        if let Ok(raw) = fs::read_to_string(&self.path) {
-            if let Ok(parsed) = serde_json::from_str::<DockSettings>(&raw) {
-                return parsed.sanitize();
+        if self.path.exists() {
+            if let Ok(raw) = fs::read_to_string(&self.path) {
+                if let Ok(parsed) = serde_json::from_str::<DockSettings>(&raw) {
+                    return parsed.sanitize();
+                }
             }
+            // Bestaande C# settings.json niet overschrijven bij een onbekend formaat
+            return self.default_settings();
         }
         let defaults = self.default_settings();
         let _ = self.save(&defaults);
@@ -460,6 +512,9 @@ impl DockSettingsStore {
         let tmp = self.path.with_extension("json.tmp");
         let payload = serde_json::to_string_pretty(settings)?;
         fs::write(&tmp, payload)?;
+        if self.path.exists() {
+            let _ = fs::remove_file(&self.path);
+        }
         fs::rename(tmp, &self.path)?;
         Ok(())
     }
@@ -486,6 +541,19 @@ mod tests {
         assert_eq!(parsed.placement, DockPlacement::Left);
         assert_eq!(parsed.auto_hide_duration_ms, 700);
         assert!(parsed.use_mac_dock_start_menu);
+    }
+
+    #[test]
+    fn parses_csharp_integer_placement_enum() {
+        let sample = r#"{
+            "SchemaVersion": 1,
+            "Placement": 2,
+            "HideWindowsTaskbar": true
+        }"#;
+        let parsed = serde_json::from_str::<DockSettings>(sample)
+            .unwrap()
+            .sanitize();
+        assert_eq!(parsed.placement, DockPlacement::Right);
     }
 
     #[test]
@@ -668,15 +736,252 @@ mod tests {
     {
       path: 'src/win32/mod.rs',
       language: 'rust',
-      summary: 'Win32 OS-integratie modules (AppBar, taakbalk-beheer, monitoren en shell-overlay detectie)',
+      summary: 'Win32 OS-integratie modules (AppBar, icon-extractor, launcher, taakbalk-beheer, monitoren en shell-overlay detectie)',
       content: `#[cfg(windows)]
 pub mod appbar;
 #[cfg(windows)]
 pub mod monitors;
 #[cfg(windows)]
+pub mod shell_launch;
+#[cfg(windows)]
 pub mod shell_overlay;
 #[cfg(windows)]
 pub mod taskbar;
+`,
+    },
+    {
+      path: 'src/win32/shell_launch.rs',
+      language: 'rust',
+      summary: 'Windows Shell-launcher, WIC HICON->Direct2D icon-extractor, Win-sneltoetsen en actieve app-naam',
+      content: `use std::path::Path;
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext};
+use windows::Win32::Graphics::Imaging::{
+    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+};
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_A,
+    VK_LWIN, VK_N, VK_S,
+};
+use windows::Win32::UI::Shell::{
+    SHGetFileInfoW, ShellExecuteW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetForegroundWindow, GetWindowThreadProcessId, SW_SHOWNORMAL,
+};
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+pub fn expand_env_vars(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let wide = to_wide(input);
+    unsafe {
+        let mut buf = vec![0u16; 1024];
+        let len = ExpandEnvironmentStringsW(PCWSTR(wide.as_ptr()), Some(&mut buf));
+        if len > 0 && (len as usize) <= buf.len() {
+            let trimmed = (len as usize).saturating_sub(1);
+            return String::from_utf16_lossy(&buf[..trimmed]);
+        }
+    }
+    input.to_string()
+}
+
+pub fn launch_target(target_path: &str, arguments: Option<&str>, working_dir: Option<&str>) {
+    let expanded = expand_env_vars(target_path);
+    let file_w = to_wide(&expanded);
+    let args_w = arguments.map(expand_env_vars).map(|s| to_wide(&s));
+    let dir_w = working_dir.map(expand_env_vars).map(|s| to_wide(&s));
+
+    unsafe {
+        let _ = ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            args_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            dir_w
+                .as_ref()
+                .map(|v| PCWSTR(v.as_ptr()))
+                .unwrap_or(PCWSTR::null()),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+pub fn open_windows_start() {
+    send_win_chord(None);
+}
+
+pub fn open_windows_search() {
+    send_win_chord(Some(VK_S));
+}
+
+pub fn open_quick_settings() {
+    send_win_chord(Some(VK_A));
+}
+
+pub fn open_notification_center() {
+    send_win_chord(Some(VK_N));
+}
+
+fn send_win_chord(second_key: Option<VIRTUAL_KEY>) {
+    let make_key = |vk: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: if up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    Default::default()
+                },
+                ..Default::default()
+            },
+        },
+    };
+
+    let mut inputs = Vec::with_capacity(4);
+    inputs.push(make_key(VK_LWIN, false));
+    if let Some(k) = second_key {
+        inputs.push(make_key(k, false));
+        inputs.push(make_key(k, true));
+    }
+    inputs.push(make_key(VK_LWIN, true));
+
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn extract_icon_bitmap(
+    d2d_context: &ID2D1DeviceContext,
+    target_path: &str,
+) -> Option<ID2D1Bitmap1> {
+    let expanded = expand_env_vars(target_path);
+    if !expanded.starts_with("shell:") && !Path::new(&expanded).exists() {
+        return None;
+    }
+
+    let wide = to_wide(&expanded);
+    unsafe {
+        let mut sfi = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            Default::default(),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok == 0 || sfi.hIcon.0.is_null() {
+            return None;
+        }
+
+        let result = (|| -> windows::core::Result<ID2D1Bitmap1> {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+            let wic_bmp = wic.CreateBitmapFromHICON(sfi.hIcon)?;
+            let converter = wic.CreateFormatConverter()?;
+            converter.Initialize(
+                &wic_bmp,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            d2d_context.CreateBitmapFromWicBitmap(&converter, None)
+        })();
+
+        let _ = DestroyIcon(sfi.hIcon);
+        result.ok()
+    }
+}
+
+pub fn get_foreground_app_label() -> Option<String> {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == GetCurrentProcessId() {
+            return None;
+        }
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        let stem = Path::new(&full).file_stem()?.to_string_lossy().into_owned();
+        if stem.eq_ignore_ascii_case("explorer") {
+            return Some("Bureaublad".to_string());
+        }
+        let mut chars = stem.chars();
+        match chars.next() {
+            Some(first) => Some(first.to_uppercase().collect::<String>() + chars.as_str()),
+            None => None,
+        }
+    }
+}
+
+pub fn format_dutch_clock_now() -> String {
+    let st = unsafe { GetLocalTime() };
+    let day_name = match st.wDayOfWeek {
+        0 => "zo",
+        1 => "ma",
+        2 => "di",
+        3 => "wo",
+        4 => "do",
+        5 => "vr",
+        6 => "za",
+        _ => "",
+    };
+    let month_name = match st.wMonth {
+        1 => "jan",
+        2 => "feb",
+        3 => "mrt",
+        4 => "apr",
+        5 => "mei",
+        6 => "jun",
+        7 => "jul",
+        8 => "aug",
+        9 => "sep",
+        10 => "okt",
+        11 => "nov",
+        12 => "dec",
+        _ => "",
+    };
+    format!(
+        "{} {} {}  {:02}:{:02}",
+        day_name, st.wDay, month_name, st.wHour, st.wMinute
+    )
+}
 `,
     },
     {
@@ -1191,63 +1496,118 @@ pub mod d2d_topbar;
     {
       path: 'src/render/d2d_dock.rs',
       language: 'rust',
-      summary: 'Raw Win32 + Direct2D + DirectComposition zwevend Liquid Glass Dock-venster met wegduik-timer en Ctrl+Shift+R hotkey',
-      content: `use crate::dock_engine::{compute_dock_position_px, cubic_ease_out};
-use crate::settings::{DockPlacement, DockSettings};
+      summary: 'Interactief Raw Win32 + Direct2D + DirectComposition Liquid Glass Dock met echte Windows-iconen, hover-vergroting, app-lancering en contextmenu',
+      content: `use crate::dock_engine::{
+    calculate_magnification_scale, compute_dock_position_px, cubic_ease_out,
+};
+use crate::settings::{DockPlacement, DockSettings, DockSettingsStore};
+use crate::win32::appbar::unregister_all_appbars_safe;
 use crate::win32::monitors::MonitorDescriptor;
+use crate::win32::shell_launch::{
+    extract_icon_bitmap, launch_target, open_windows_search, open_windows_start,
+};
 use crate::win32::shell_overlay::is_windows_shell_overlay_active;
-use crate::win32::taskbar::restore_all_taskbars_safe;
+use crate::win32::taskbar::{restore_all_taskbars_safe, set_taskbars_hidden};
 use std::time::Instant;
 use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT,
+    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, PostQuitMessage,
-    RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_HOTKEY,
-    WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_CHECKED, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, SWP_NOACTIVATE, SWP_NOSIZE, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
 const HOTKEY_RESTORE_TASKBAR: i32 = 0x4D44;
+const HOTKEY_EXIT_MACDOCK: i32 = 0x4D45;
 const TIMER_OVERLAY_POLL: usize = 1;
 const TIMER_ANIMATION_TICK: usize = 2;
+
+const CMD_PLACE_BOTTOM: usize = 1001;
+const CMD_PLACE_LEFT: usize = 1002;
+const CMD_PLACE_RIGHT: usize = 1003;
+const CMD_TOGGLE_DARK: usize = 1004;
+const CMD_TOGGLE_TASKBAR: usize = 1005;
+const CMD_OPEN_SETTINGS_JSON: usize = 1006;
+const CMD_EXIT_MACDOCK: usize = 1099;
+
+#[derive(Clone)]
+enum TileAction {
+    StartMenu,
+    WindowsSearch,
+    LaunchApp {
+        target_path: String,
+        arguments: Option<String>,
+        working_directory: Option<String>,
+    },
+    RecycleBin,
+}
+
+struct DockTile {
+    _label: String,
+    badge_text: String,
+    accent_rgb: (f32, f32, f32),
+    action: TileAction,
+    bitmap: Option<ID2D1Bitmap1>,
+}
 
 struct DockWindowState {
     settings: DockSettings,
     monitor: MonitorDescriptor,
+    tiles: Vec<DockTile>,
     width_px: i32,
     height_px: i32,
+    hover_index: Option<usize>,
+    hover_axis_dip: Option<f64>,
+    tracking_mouse: bool,
     ducked_for_overlay: bool,
     visibility_progress: f64,
     anim_from: f64,
     anim_to: f64,
     anim_started: Instant,
     d2d_context: ID2D1DeviceContext,
+    text_format: IDWriteTextFormat,
     swap_chain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
@@ -1258,47 +1618,139 @@ pub struct D2dDockWindow {
     hwnd: HWND,
 }
 
+fn build_dock_tiles(d2d_context: &ID2D1DeviceContext, settings: &DockSettings) -> Vec<DockTile> {
+    let mut tiles = Vec::new();
+    let palette: &[(f32, f32, f32)] = &[
+        (0.18, 0.54, 0.96),
+        (0.16, 0.68, 0.56),
+        (0.54, 0.36, 0.94),
+        (0.92, 0.48, 0.18),
+        (0.86, 0.28, 0.44),
+        (0.24, 0.62, 0.88),
+    ];
+
+    if settings.show_start_and_search_on_dock {
+        tiles.push(DockTile {
+            _label: "Start".to_string(),
+            badge_text: "⊞".to_string(),
+            accent_rgb: (0.14, 0.52, 0.98),
+            action: TileAction::StartMenu,
+            bitmap: None,
+        });
+        tiles.push(DockTile {
+            _label: "Zoeken".to_string(),
+            badge_text: "⌕".to_string(),
+            accent_rgb: (0.28, 0.44, 0.72),
+            action: TileAction::WindowsSearch,
+            bitmap: None,
+        });
+    }
+
+    for (idx, item) in settings.pinned_items.iter().enumerate() {
+        let initial = item
+            .display_name
+            .chars()
+            .next()
+            .map(|c| c.to_uppercase().to_string())
+            .unwrap_or_else(|| "A".to_string());
+        let bitmap = extract_icon_bitmap(d2d_context, &item.target_path);
+        tiles.push(DockTile {
+            _label: item.display_name.clone(),
+            badge_text: initial,
+            accent_rgb: palette[idx % palette.len()],
+            action: TileAction::LaunchApp {
+                target_path: item.target_path.clone(),
+                arguments: item.arguments.clone(),
+                working_directory: item.working_directory.clone(),
+            },
+            bitmap,
+        });
+    }
+
+    if settings.show_recycle_bin_on_dock {
+        let bitmap = extract_icon_bitmap(d2d_context, "shell:RecycleBinFolder");
+        tiles.push(DockTile {
+            _label: "Prullenbak".to_string(),
+            badge_text: "🗑".to_string(),
+            accent_rgb: (0.36, 0.42, 0.52),
+            action: TileAction::RecycleBin,
+            bitmap,
+        });
+    }
+
+    tiles
+}
+
+fn compute_dock_dimensions_px(
+    settings: &DockSettings,
+    monitor: &MonitorDescriptor,
+    tile_count: usize,
+) -> (i32, i32) {
+    let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
+    let count = tile_count.max(1) as f64;
+    let icon_dip = settings.icon_size;
+    let pad_dip = settings.dock_padding;
+    let gap_dip = settings.icon_spacing;
+    let span_dip = count * icon_dip + (count - 1.0).max(0.0) * gap_dip + pad_dip * 2.0 + 8.0;
+    let cross_dip = icon_dip + pad_dip * 2.0 + 12.0;
+
+    let (width_dip, height_dip) = match settings.placement {
+        DockPlacement::Bottom => (span_dip, cross_dip),
+        DockPlacement::Left | DockPlacement::Right => (cross_dip, span_dip),
+    };
+
+    let max_w = (monitor.bounds.width as f64 * 0.94).max(200.0);
+    let max_h = (monitor.bounds.height as f64 * 0.88).max(200.0);
+    let w_px = ((width_dip * dpi_scale).round()).min(max_w).max(64.0) as i32;
+    let h_px = ((height_dip * dpi_scale).round()).min(max_h).max(64.0) as i32;
+    (w_px, h_px)
+}
+
+fn compute_dock_origin_px(
+    settings: &DockSettings,
+    monitor: &MonitorDescriptor,
+    width_px: i32,
+    height_px: i32,
+) -> (i32, i32) {
+    let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
+    let offset_px = (settings.edge_offset * dpi_scale).round() as i32;
+    let top_bar_px = if settings.show_top_menu_bar {
+        (30.0 * dpi_scale).round() as i32
+    } else {
+        0
+    };
+    let area = if settings.hide_windows_taskbar {
+        monitor.bounds
+    } else {
+        monitor.work_area
+    };
+    compute_dock_position_px(
+        area,
+        monitor.bounds,
+        width_px,
+        height_px,
+        settings.placement,
+        offset_px,
+        top_bar_px,
+    )
+}
+
 impl D2dDockWindow {
     pub fn create(settings: DockSettings, monitor: MonitorDescriptor) -> Result<Self> {
         let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
-        let item_count = (settings.pinned_items.len().max(5) + 3) as f64;
-        let icon_dip = settings.icon_size;
-        let pad_dip = settings.dock_padding;
-        let gap_dip = settings.icon_spacing;
-
-        let (width_dip, height_dip) = match settings.placement {
-            DockPlacement::Bottom => (
-                item_count * (icon_dip + gap_dip) + pad_dip * 2.0,
-                icon_dip + pad_dip * 2.0 + 10.0,
-            ),
-            DockPlacement::Left | DockPlacement::Right => (
-                icon_dip + pad_dip * 2.0 + 10.0,
-                item_count * (icon_dip + gap_dip) + pad_dip * 2.0,
-            ),
-        };
-
-        let width_px = (width_dip * dpi_scale).round() as i32;
-        let height_px = (height_dip * dpi_scale).round() as i32;
-        let offset_px = (settings.edge_offset * dpi_scale).round() as i32;
-        let top_bar_px = if settings.show_top_menu_bar {
-            (30.0 * dpi_scale).round() as i32
-        } else {
-            0
-        };
-        let area = if settings.hide_windows_taskbar {
-            monitor.bounds
-        } else {
-            monitor.work_area
-        };
-        let (pos_x, pos_y) = compute_dock_position_px(
-            area,
-            monitor.bounds,
-            width_px,
-            height_px,
-            settings.placement,
-            offset_px,
-            top_bar_px,
-        );
+        let initial_count = settings.pinned_items.len()
+            + if settings.show_start_and_search_on_dock {
+                2
+            } else {
+                0
+            }
+            + if settings.show_recycle_bin_on_dock {
+                1
+            } else {
+                0
+            };
+        let (width_px, height_px) = compute_dock_dimensions_px(&settings, &monitor, initial_count);
+        let (pos_x, pos_y) = compute_dock_origin_px(&settings, &monitor, width_px, height_px);
 
         unsafe {
             let hinstance = GetModuleHandleW(None)?;
@@ -1306,6 +1758,7 @@ impl D2dDockWindow {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(dock_wnd_proc),
                 hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -1326,20 +1779,27 @@ impl D2dDockWindow {
                 None,
             )?;
 
-            let (d2d_context, swap_chain, dcomp_device, dcomp_target, dcomp_visual) =
+            let (d2d_context, text_format, swap_chain, dcomp_device, dcomp_target, dcomp_visual) =
                 init_direct2d_and_dcomp(hwnd, width_px as u32, height_px as u32, dpi_scale as f32)?;
+
+            let tiles = build_dock_tiles(&d2d_context, &settings);
 
             let state = Box::new(DockWindowState {
                 settings,
                 monitor,
+                tiles,
                 width_px,
                 height_px,
+                hover_index: None,
+                hover_axis_dip: None,
+                tracking_mouse: false,
                 ducked_for_overlay: false,
                 visibility_progress: 1.0,
                 anim_from: 1.0,
                 anim_to: 1.0,
                 anim_started: Instant::now(),
                 d2d_context,
+                text_format,
                 swap_chain,
                 dcomp_device,
                 _dcomp_target: dcomp_target,
@@ -1349,9 +1809,10 @@ impl D2dDockWindow {
             render_dock_frame(&state)?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
 
-            // Ctrl+Shift+R noodherstel voor Windows-taakbalk
+            // Ctrl+Shift+R noodherstel voor Windows-taakbalk, Ctrl+Shift+Q sluit MacDock netjes af
             let _ = RegisterHotKey(hwnd, HOTKEY_RESTORE_TASKBAR, MOD_CONTROL | MOD_SHIFT, 0x52);
-            let _ = SetTimer(hwnd, TIMER_OVERLAY_POLL, 120, None);
+            let _ = RegisterHotKey(hwnd, HOTKEY_EXIT_MACDOCK, MOD_CONTROL | MOD_SHIFT, 0x51);
+            let _ = SetTimer(hwnd, TIMER_OVERLAY_POLL, 150, None);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             Ok(Self { hwnd })
@@ -1363,9 +1824,66 @@ impl Drop for D2dDockWindow {
     fn drop(&mut self) {
         unsafe {
             let _ = UnregisterHotKey(self.hwnd, HOTKEY_RESTORE_TASKBAR);
+            let _ = UnregisterHotKey(self.hwnd, HOTKEY_EXIT_MACDOCK);
+            let _ = KillTimer(self.hwnd, TIMER_OVERLAY_POLL);
+            let _ = KillTimer(self.hwnd, TIMER_ANIMATION_TICK);
             let _ = DestroyWindow(self.hwnd);
         }
     }
+}
+
+unsafe fn create_d3d11_device() -> Result<ID3D11Device> {
+    let mut device: Option<ID3D11Device> = None;
+    let hw = D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    );
+    if hw.is_ok() {
+        if let Some(dev) = device {
+            return Ok(dev);
+        }
+    }
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_WARP,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    )?;
+    Ok(device.unwrap())
+}
+
+unsafe fn bind_dock_swap_chain(
+    d2d_context: &ID2D1DeviceContext,
+    swap_chain: &IDXGISwapChain1,
+    dpi_scale: f32,
+) -> Result<()> {
+    let surface: IDXGISurface = swap_chain.GetBuffer(0)?;
+    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0 * dpi_scale,
+        dpiY: 96.0 * dpi_scale,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        ..Default::default()
+    };
+    let target_bitmap = d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))?;
+    d2d_context.SetTarget(&target_bitmap);
+    d2d_context.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+    Ok(())
 }
 
 unsafe fn init_direct2d_and_dcomp(
@@ -1375,31 +1893,32 @@ unsafe fn init_direct2d_and_dcomp(
     dpi_scale: f32,
 ) -> Result<(
     ID2D1DeviceContext,
+    IDWriteTextFormat,
     IDXGISwapChain1,
     IDCompositionDevice,
     IDCompositionTarget,
     IDCompositionVisual,
 )> {
-    let mut d3d_device: Option<ID3D11Device> = None;
-    D3D11CreateDevice(
-        None,
-        D3D_DRIVER_TYPE_HARDWARE,
-        None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-        None,
-        D3D11_SDK_VERSION,
-        Some(&mut d3d_device),
-        None,
-        None,
-    )?;
-    let d3d_device = d3d_device.unwrap();
+    let d3d_device = create_d3d11_device()?;
     let dxgi_device: IDXGIDevice = d3d_device.cast()?;
 
     let d2d_factory: ID2D1Factory1 =
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let d2d_device: ID2D1Device = d2d_factory.CreateDevice(&dxgi_device)?;
     let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-    d2d_context.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+
+    let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let text_format = dwrite.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        18.0,
+        w!("nl-NL"),
+    )?;
+    text_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+    text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
     let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()?;
     let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1418,20 +1937,7 @@ unsafe fn init_direct2d_and_dcomp(
         ..Default::default()
     };
     let swap_chain = dxgi_factory.CreateSwapChainForComposition(&dxgi_device, &desc, None)?;
-
-    let surface: IDXGISurface = swap_chain.GetBuffer(0)?;
-    let bmp_props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0 * dpi_scale,
-        dpiY: 96.0 * dpi_scale,
-        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-        ..Default::default()
-    };
-    let target_bitmap = d2d_context.CreateBitmapFromDxgiSurface(&surface, Some(&bmp_props))?;
-    d2d_context.SetTarget(&target_bitmap);
+    bind_dock_swap_chain(&d2d_context, &swap_chain, dpi_scale)?;
 
     let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
     let dcomp_target = dcomp_device.CreateTargetForHwnd(hwnd, true)?;
@@ -1442,6 +1948,7 @@ unsafe fn init_direct2d_and_dcomp(
 
     Ok((
         d2d_context,
+        text_format,
         swap_chain,
         dcomp_device,
         dcomp_target,
@@ -1449,12 +1956,76 @@ unsafe fn init_direct2d_and_dcomp(
     ))
 }
 
+fn tile_rects_dip(state: &DockWindowState) -> Vec<D2D_RECT_F> {
+    let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+    let w = state.width_px as f32 / dpi_scale;
+    let h = state.height_px as f32 / dpi_scale;
+    let count = state.tiles.len();
+    if count == 0 {
+        return Vec::new();
+    }
+
+    let pad = state.settings.dock_padding as f32;
+    let gap = state.settings.icon_spacing as f32;
+    let available = match state.settings.placement {
+        DockPlacement::Bottom => (w - pad * 2.0 - gap * (count.saturating_sub(1) as f32)).max(24.0),
+        DockPlacement::Left | DockPlacement::Right => {
+            (h - pad * 2.0 - gap * (count.saturating_sub(1) as f32)).max(24.0)
+        }
+    };
+    let icon_sz = (state.settings.icon_size as f32).min(available / count as f32);
+    let total_span = icon_sz * count as f32 + gap * (count.saturating_sub(1) as f32);
+
+    let mut rects = Vec::with_capacity(count);
+    for idx in 0..count {
+        match state.settings.placement {
+            DockPlacement::Bottom => {
+                let start_x = ((w - total_span) * 0.5).max(pad);
+                let left = start_x + idx as f32 * (icon_sz + gap);
+                let top = ((h - icon_sz) * 0.5).max(2.0);
+                rects.push(D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + icon_sz,
+                    bottom: top + icon_sz,
+                });
+            }
+            DockPlacement::Left | DockPlacement::Right => {
+                let start_y = ((h - total_span) * 0.5).max(pad);
+                let top = start_y + idx as f32 * (icon_sz + gap);
+                let left = ((w - icon_sz) * 0.5).max(2.0);
+                rects.push(D2D_RECT_F {
+                    left,
+                    top,
+                    right: left + icon_sz,
+                    bottom: top + icon_sz,
+                });
+            }
+        }
+    }
+    rects
+}
+
+fn hit_test_tile(state: &DockWindowState, x_dip: f32, y_dip: f32) -> Option<usize> {
+    let rects = tile_rects_dip(state);
+    for (idx, r) in rects.iter().enumerate() {
+        if x_dip >= r.left - 3.0
+            && x_dip <= r.right + 3.0
+            && y_dip >= r.top - 3.0
+            && y_dip <= r.bottom + 3.0
+        {
+            return Some(idx);
+        }
+    }
+    None
+}
+
 unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
     let ctx = &state.d2d_context;
     let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
     let w = state.width_px as f32 / dpi_scale;
     let h = state.height_px as f32 / dpi_scale;
-    let radius = state.settings.corner_radius as f32;
+    let radius = (state.settings.corner_radius as f32).min(h * 0.45).min(w * 0.45);
     let vis = state.visibility_progress as f32;
 
     ctx.BeginDraw();
@@ -1469,10 +2040,10 @@ unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
         let base_alpha = (state.settings.opacity as f32 * vis).clamp(0.0, 1.0);
         let fill_color = if state.settings.dark_mode {
             D2D1_COLOR_F {
-                r: 0.08 * base_alpha,
-                g: 0.10 * base_alpha,
+                r: 0.07 * base_alpha,
+                g: 0.09 * base_alpha,
                 b: 0.14 * base_alpha,
-                a: base_alpha * 0.86,
+                a: base_alpha * 0.84,
             }
         } else {
             D2D1_COLOR_F {
@@ -1482,15 +2053,42 @@ unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
                 a: base_alpha * 0.88,
             }
         };
-        let border_color = D2D1_COLOR_F {
-            r: 1.0 * vis,
-            g: 1.0 * vis,
-            b: 1.0 * vis,
-            a: 0.24 * vis,
+        let border_color = if state.settings.dark_mode {
+            D2D1_COLOR_F {
+                r: 1.0 * vis,
+                g: 1.0 * vis,
+                b: 1.0 * vis,
+                a: 0.24 * vis,
+            }
+        } else {
+            D2D1_COLOR_F {
+                r: 0.10 * vis,
+                g: 0.14 * vis,
+                b: 0.22 * vis,
+                a: 0.18 * vis,
+            }
         };
 
         let fill_brush = ctx.CreateSolidColorBrush(&fill_color, None)?;
         let border_brush = ctx.CreateSolidColorBrush(&border_color, None)?;
+        let text_brush = ctx.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: 1.0 * vis,
+                g: 1.0 * vis,
+                b: 1.0 * vis,
+                a: 0.96 * vis,
+            },
+            None,
+        )?;
+        let hover_glow_brush = ctx.CreateSolidColorBrush(
+            &D2D1_COLOR_F {
+                r: 1.0 * vis,
+                g: 1.0 * vis,
+                b: 1.0 * vis,
+                a: 0.18 * vis,
+            },
+            None,
+        )?;
 
         let pill = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
@@ -1505,40 +2103,96 @@ unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
         ctx.FillRoundedRectangle(&pill, &fill_brush);
         ctx.DrawRoundedRectangle(&pill, &border_brush, 1.0, None);
 
-        // Icon-tegel placeholders (in volledige fase gekoppeld aan WIC/HICON Direct2D-bitmaps)
-        let icon_sz = state.settings.icon_size as f32;
-        let pad = state.settings.dock_padding as f32;
-        let gap = state.settings.icon_spacing as f32;
-        let tile_color = D2D1_COLOR_F {
-            r: 0.22 * vis,
-            g: 0.52 * vis,
-            b: 0.96 * vis,
-            a: 0.88 * vis,
-        };
-        let tile_brush = ctx.CreateSolidColorBrush(&tile_color, None)?;
-        let count = state.settings.pinned_items.len().max(5);
-        for idx in 0..count {
-            let offset = pad + idx as f32 * (icon_sz + gap);
-            let tile_rect = match state.settings.placement {
-                DockPlacement::Bottom => D2D_RECT_F {
-                    left: offset,
-                    top: pad,
-                    right: offset + icon_sz,
-                    bottom: pad + icon_sz,
-                },
-                DockPlacement::Left | DockPlacement::Right => D2D_RECT_F {
-                    left: pad,
-                    top: offset,
-                    right: pad + icon_sz,
-                    bottom: offset + icon_sz,
-                },
+        let rects = tile_rects_dip(state);
+        for (idx, base_rect) in rects.iter().enumerate() {
+            let Some(tile) = state.tiles.get(idx) else {
+                continue;
             };
-            let tile_rr = D2D1_ROUNDED_RECT {
-                rect: tile_rect,
-                radiusX: icon_sz * 0.24,
-                radiusY: icon_sz * 0.24,
+            let center_axis = match state.settings.placement {
+                DockPlacement::Bottom => ((base_rect.left + base_rect.right) * 0.5) as f64,
+                DockPlacement::Left | DockPlacement::Right => {
+                    ((base_rect.top + base_rect.bottom) * 0.5) as f64
+                }
             };
-            ctx.FillRoundedRectangle(&tile_rr, &tile_brush);
+            let mag_scale = match state.hover_axis_dip {
+                Some(mouse_axis) => calculate_magnification_scale(
+                    mouse_axis - center_axis,
+                    110.0,
+                    state.settings.magnification_boost.min(0.24),
+                    state.settings.magnification,
+                ) as f32,
+                None => 1.0,
+            };
+
+            let cx = (base_rect.left + base_rect.right) * 0.5;
+            let cy = (base_rect.top + base_rect.bottom) * 0.5;
+            let half = ((base_rect.right - base_rect.left) * 0.5 * mag_scale)
+                .min((w.min(h) - 6.0) * 0.5);
+            let draw_rect = D2D_RECT_F {
+                left: cx - half,
+                top: cy - half,
+                right: cx + half,
+                bottom: cy + half,
+            };
+            let is_hovered = state.hover_index == Some(idx);
+
+            if is_hovered {
+                let hover_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: draw_rect.left - 3.0,
+                        top: draw_rect.top - 3.0,
+                        right: draw_rect.right + 3.0,
+                        bottom: draw_rect.bottom + 3.0,
+                    },
+                    radiusX: half * 0.52,
+                    radiusY: half * 0.52,
+                };
+                ctx.FillRoundedRectangle(&hover_rr, &hover_glow_brush);
+            }
+
+            if let Some(ref bmp) = tile.bitmap {
+                let pad_in = (half * 0.14).max(2.0);
+                let bmp_rect = D2D_RECT_F {
+                    left: draw_rect.left + pad_in,
+                    top: draw_rect.top + pad_in,
+                    right: draw_rect.right - pad_in,
+                    bottom: draw_rect.bottom - pad_in,
+                };
+                ctx.DrawBitmap(
+                    bmp,
+                    Some(&bmp_rect),
+                    vis,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            } else {
+                let (r, g, b) = tile.accent_rgb;
+                let tile_brush = ctx.CreateSolidColorBrush(
+                    &D2D1_COLOR_F {
+                        r: r * vis,
+                        g: g * vis,
+                        b: b * vis,
+                        a: 0.92 * vis,
+                    },
+                    None,
+                )?;
+                let tile_rr = D2D1_ROUNDED_RECT {
+                    rect: draw_rect,
+                    radiusX: half * 0.48,
+                    radiusY: half * 0.48,
+                };
+                ctx.FillRoundedRectangle(&tile_rr, &tile_brush);
+                let label_w: Vec<u16> = tile.badge_text.encode_utf16().collect();
+                ctx.DrawText(
+                    &label_w,
+                    &state.text_format,
+                    &draw_rect,
+                    &text_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
         }
     }
 
@@ -1546,6 +2200,140 @@ unsafe fn render_dock_frame(state: &DockWindowState) -> Result<()> {
     state.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
     state.dcomp_device.Commit()?;
     Ok(())
+}
+
+unsafe fn rebuild_dock_layout(hwnd: HWND, state: &mut DockWindowState) {
+    let (new_w, new_h) =
+        compute_dock_dimensions_px(&state.settings, &state.monitor, state.tiles.len());
+    let (pos_x, pos_y) = compute_dock_origin_px(&state.settings, &state.monitor, new_w, new_h);
+
+    let _ = SetWindowPos(hwnd, HWND_TOPMOST, pos_x, pos_y, new_w, new_h, SWP_NOACTIVATE);
+    if new_w != state.width_px || new_h != state.height_px {
+        state.width_px = new_w;
+        state.height_px = new_h;
+        state.d2d_context.SetTarget(None);
+        if state
+            .swap_chain
+            .ResizeBuffers(
+                2,
+                new_w.max(1) as u32,
+                new_h.max(1) as u32,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_SWAP_CHAIN_FLAG(0),
+            )
+            .is_ok()
+        {
+            let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+            let _ = bind_dock_swap_chain(&state.d2d_context, &state.swap_chain, dpi_scale);
+        }
+    }
+    let _ = render_dock_frame(state);
+}
+
+unsafe fn show_dock_context_menu(hwnd: HWND, state: &mut DockWindowState) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let bottom_flag = if state.settings.placement == DockPlacement::Bottom {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let left_flag = if state.settings.placement == DockPlacement::Left {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let right_flag = if state.settings.placement == DockPlacement::Right {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let dark_flag = if state.settings.dark_mode {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+    let tb_flag = if state.settings.hide_windows_taskbar {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING | MF_UNCHECKED
+    };
+
+    let _ = AppendMenuW(menu, bottom_flag, CMD_PLACE_BOTTOM, w!("Positie: Onderkant"));
+    let _ = AppendMenuW(menu, left_flag, CMD_PLACE_LEFT, w!("Positie: Links"));
+    let _ = AppendMenuW(menu, right_flag, CMD_PLACE_RIGHT, w!("Positie: Rechts"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, dark_flag, CMD_TOGGLE_DARK, w!("Donkere modus"));
+    let _ = AppendMenuW(
+        menu,
+        tb_flag,
+        CMD_TOGGLE_TASKBAR,
+        w!("Windows-taakbalk verbergen"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_OPEN_SETTINGS_JSON,
+        w!("Instellingen openen (settings.json)"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT_MACDOCK, w!("MacDock afsluiten"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = DestroyMenu(menu);
+
+    let store = DockSettingsStore::new();
+    match cmd {
+        CMD_PLACE_BOTTOM => {
+            state.settings.move_with_floating_margin(DockPlacement::Bottom);
+            let _ = store.save(&state.settings);
+            rebuild_dock_layout(hwnd, state);
+        }
+        CMD_PLACE_LEFT => {
+            state.settings.move_with_floating_margin(DockPlacement::Left);
+            let _ = store.save(&state.settings);
+            rebuild_dock_layout(hwnd, state);
+        }
+        CMD_PLACE_RIGHT => {
+            state.settings.move_with_floating_margin(DockPlacement::Right);
+            let _ = store.save(&state.settings);
+            rebuild_dock_layout(hwnd, state);
+        }
+        CMD_TOGGLE_DARK => {
+            state.settings.dark_mode = !state.settings.dark_mode;
+            let _ = store.save(&state.settings);
+            let _ = render_dock_frame(state);
+        }
+        CMD_TOGGLE_TASKBAR => {
+            state.settings.hide_windows_taskbar = !state.settings.hide_windows_taskbar;
+            set_taskbars_hidden(state.settings.hide_windows_taskbar);
+            let _ = store.save(&state.settings);
+            rebuild_dock_layout(hwnd, state);
+        }
+        CMD_OPEN_SETTINGS_JSON => {
+            let path_str = store.settings_path().to_string_lossy().into_owned();
+            launch_target(&path_str, None, None);
+        }
+        CMD_EXIT_MACDOCK => {
+            unregister_all_appbars_safe();
+            restore_all_taskbars_safe();
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
 }
 
 unsafe extern "system" fn dock_wnd_proc(
@@ -1557,9 +2345,97 @@ unsafe extern "system" fn dock_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockWindowState;
 
     match msg {
-        WM_HOTKEY if wparam.0 as i32 == HOTKEY_RESTORE_TASKBAR => {
-            restore_all_taskbars_safe();
+        WM_SETCURSOR if !ptr.is_null() => {
+            let state = &*ptr;
+            let cursor_id = if state.hover_index.is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE if !ptr.is_null() => {
+            let state = &mut *ptr;
+            if !state.tracking_mouse {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                state.tracking_mouse = true;
+            }
+            let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+            let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / dpi_scale;
+            let y_dip = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / dpi_scale;
+            let next_axis = match state.settings.placement {
+                DockPlacement::Bottom => x_dip as f64,
+                DockPlacement::Left | DockPlacement::Right => y_dip as f64,
+            };
+            let next_hover = hit_test_tile(state, x_dip, y_dip);
+            if next_hover != state.hover_index || state.hover_axis_dip != Some(next_axis) {
+                state.hover_index = next_hover;
+                state.hover_axis_dip = Some(next_axis);
+                let _ = render_dock_frame(state);
+            }
             return LRESULT(0);
+        }
+        WM_MOUSELEAVE if !ptr.is_null() => {
+            let state = &mut *ptr;
+            state.tracking_mouse = false;
+            state.hover_index = None;
+            state.hover_axis_dip = None;
+            let _ = render_dock_frame(state);
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP if !ptr.is_null() => {
+            let state = &*ptr;
+            let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+            let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / dpi_scale;
+            let y_dip = (((lparam.0 >> 16) & 0xFFFF) as i16 as f32) / dpi_scale;
+            if let Some(idx) = hit_test_tile(state, x_dip, y_dip) {
+                if let Some(tile) = state.tiles.get(idx) {
+                    match &tile.action {
+                        TileAction::StartMenu => open_windows_start(),
+                        TileAction::WindowsSearch => open_windows_search(),
+                        TileAction::RecycleBin => {
+                            launch_target("shell:RecycleBinFolder", None, None);
+                        }
+                        TileAction::LaunchApp {
+                            target_path,
+                            arguments,
+                            working_directory,
+                        } => {
+                            launch_target(
+                                target_path,
+                                arguments.as_deref(),
+                                working_directory.as_deref(),
+                            );
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP if !ptr.is_null() => {
+            let state = &mut *ptr;
+            show_dock_context_menu(hwnd, state);
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_RESTORE_TASKBAR {
+                restore_all_taskbars_safe();
+                return LRESULT(0);
+            } else if wparam.0 as i32 == HOTKEY_EXIT_MACDOCK {
+                unregister_all_appbars_safe();
+                restore_all_taskbars_safe();
+                PostQuitMessage(0);
+                return LRESULT(0);
+            }
         }
         WM_TIMER if !ptr.is_null() => {
             let state = &mut *ptr;
@@ -1582,25 +2458,11 @@ unsafe extern "system" fn dock_wnd_proc(
                     state.anim_from + (state.anim_to - state.anim_from) * eased;
 
                 let dpi_scale = (state.monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
-                let offset_px = (state.settings.edge_offset * dpi_scale).round() as i32;
-                let top_bar_px = if state.settings.show_top_menu_bar {
-                    (30.0 * dpi_scale).round() as i32
-                } else {
-                    0
-                };
-                let area = if state.settings.hide_windows_taskbar {
-                    state.monitor.bounds
-                } else {
-                    state.monitor.work_area
-                };
-                let (mut bx, mut by) = compute_dock_position_px(
-                    area,
-                    state.monitor.bounds,
+                let (mut bx, mut by) = compute_dock_origin_px(
+                    &state.settings,
+                    &state.monitor,
                     state.width_px,
                     state.height_px,
-                    state.settings.placement,
-                    offset_px,
-                    top_bar_px,
                 );
                 let slide = ((1.0 - state.visibility_progress) * 110.0 * dpi_scale).round() as i32;
                 match state.settings.placement {
@@ -1619,12 +2481,15 @@ unsafe extern "system" fn dock_wnd_proc(
         WM_PAINT if !ptr.is_null() => {
             let state = &*ptr;
             let _ = render_dock_frame(state);
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
         }
         WM_DESTROY => {
             if !ptr.is_null() {
                 drop(Box::from_raw(ptr));
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
+            unregister_all_appbars_safe();
             restore_all_taskbars_safe();
             PostQuitMessage(0);
             return LRESULT(0);
@@ -1638,26 +2503,41 @@ unsafe extern "system" fn dock_wnd_proc(
     {
       path: 'src/render/d2d_topbar.rs',
       language: 'rust',
-      summary: 'Direct2D + DirectComposition macOS-bovenbalk geregistreerd als Windows AppBar (ABE_TOP) met fullscreen auto-hide',
+      summary: 'Direct2D + DirectWrite + DirectComposition macOS-bovenbalk als Windows AppBar (ABE_TOP) met live actieve app, klok, klikacties en fullscreen auto-hide',
       content: `use crate::settings::DockSettings;
-use crate::win32::appbar::{is_fullscreen_window_on_monitor, TopBarAppBar};
+use crate::win32::appbar::{
+    is_fullscreen_window_on_monitor, unregister_all_appbars_safe, TopBarAppBar,
+};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
+use crate::win32::shell_launch::{
+    format_dutch_clock_now, get_foreground_app_label, open_notification_center,
+    open_quick_settings,
+};
+use crate::win32::taskbar::restore_all_taskbars_safe;
 use windows::core::{w, Interface, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
+    DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -1667,18 +2547,25 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, KillTimer, RegisterClassW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_USERDATA, HWND_BOTTOM,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, GWLP_USERDATA, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MF_SEPARATOR,
+    MF_STRING, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const TOP_BAR_HEIGHT_DIP: f64 = 30.0;
-const TIMER_FULLSCREEN_SANITY: usize = 101;
+const TIMER_LIVE_TICK: usize = 101;
+
+const CMD_TOP_RESTORE_TASKBAR: usize = 2001;
+const CMD_TOP_EXIT: usize = 2002;
 
 struct TopBarWindowState {
     settings: DockSettings,
@@ -1687,7 +2574,13 @@ struct TopBarWindowState {
     height_px: i32,
     appbar: Option<TopBarAppBar>,
     fullscreen_hidden: bool,
+    active_app_name: String,
+    clock_text: String,
+    hover_right_zone: bool,
     d2d_context: ID2D1DeviceContext,
+    bold_format: IDWriteTextFormat,
+    regular_format: IDWriteTextFormat,
+    right_format: IDWriteTextFormat,
     swap_chain: IDXGISwapChain1,
     dcomp_device: IDCompositionDevice,
     _dcomp_target: IDCompositionTarget,
@@ -1710,6 +2603,7 @@ impl D2dTopBarWindow {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(topbar_wnd_proc),
                 hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
@@ -1738,8 +2632,16 @@ impl D2dTopBarWindow {
                 (initial_width, initial_height)
             };
 
-            let (d2d_context, swap_chain, dcomp_device, dcomp_target, dcomp_visual) =
-                init_topbar_d2d(hwnd, width_px as u32, height_px as u32, dpi_scale as f32)?;
+            let (
+                d2d_context,
+                bold_format,
+                regular_format,
+                right_format,
+                swap_chain,
+                dcomp_device,
+                dcomp_target,
+                dcomp_visual,
+            ) = init_topbar_d2d(hwnd, width_px as u32, height_px as u32, dpi_scale as f32)?;
 
             let state = Box::new(TopBarWindowState {
                 settings,
@@ -1748,7 +2650,14 @@ impl D2dTopBarWindow {
                 height_px,
                 appbar,
                 fullscreen_hidden: false,
+                active_app_name: get_foreground_app_label()
+                    .unwrap_or_else(|| "Bureaublad".to_string()),
+                clock_text: format_dutch_clock_now(),
+                hover_right_zone: false,
                 d2d_context,
+                bold_format,
+                regular_format,
+                right_format,
                 swap_chain,
                 dcomp_device,
                 _dcomp_target: dcomp_target,
@@ -1757,7 +2666,7 @@ impl D2dTopBarWindow {
 
             render_topbar_frame(&state)?;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
-            let _ = SetTimer(hwnd, TIMER_FULLSCREEN_SANITY, 1000, None);
+            let _ = SetTimer(hwnd, TIMER_LIVE_TICK, 1000, None);
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
             Ok(Self { hwnd })
@@ -1768,26 +2677,15 @@ impl D2dTopBarWindow {
 impl Drop for D2dTopBarWindow {
     fn drop(&mut self) {
         unsafe {
-            let _ = KillTimer(self.hwnd, TIMER_FULLSCREEN_SANITY);
+            let _ = KillTimer(self.hwnd, TIMER_LIVE_TICK);
             let _ = DestroyWindow(self.hwnd);
         }
     }
 }
 
-unsafe fn init_topbar_d2d(
-    hwnd: HWND,
-    width: u32,
-    height: u32,
-    dpi_scale: f32,
-) -> Result<(
-    ID2D1DeviceContext,
-    IDXGISwapChain1,
-    IDCompositionDevice,
-    IDCompositionTarget,
-    IDCompositionVisual,
-)> {
+unsafe fn create_topbar_d3d11_device() -> Result<ID3D11Device> {
     let mut d3d_device: Option<ID3D11Device> = None;
-    D3D11CreateDevice(
+    let hw = D3D11CreateDevice(
         None,
         D3D_DRIVER_TYPE_HARDWARE,
         None,
@@ -1797,15 +2695,85 @@ unsafe fn init_topbar_d2d(
         Some(&mut d3d_device),
         None,
         None,
+    );
+    if hw.is_ok() {
+        if let Some(dev) = d3d_device {
+            return Ok(dev);
+        }
+    }
+    D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_WARP,
+        None,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut d3d_device),
+        None,
+        None,
     )?;
-    let d3d_device = d3d_device.unwrap();
+    Ok(d3d_device.unwrap())
+}
+
+unsafe fn init_topbar_d2d(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    dpi_scale: f32,
+) -> Result<(
+    ID2D1DeviceContext,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDWriteTextFormat,
+    IDXGISwapChain1,
+    IDCompositionDevice,
+    IDCompositionTarget,
+    IDCompositionVisual,
+)> {
+    let d3d_device = create_topbar_d3d11_device()?;
     let dxgi_device: IDXGIDevice = d3d_device.cast()?;
 
     let d2d_factory: ID2D1Factory1 =
         D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
     let d2d_device: ID2D1Device = d2d_factory.CreateDevice(&dxgi_device)?;
     let d2d_context = d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-    d2d_context.SetDpi(96.0 * dpi_scale, 96.0 * dpi_scale);
+
+    let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+    let bold_format = dwrite.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        12.5,
+        w!("nl-NL"),
+    )?;
+    bold_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+    bold_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+    let regular_format = dwrite.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        12.5,
+        w!("nl-NL"),
+    )?;
+    regular_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+    regular_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+
+    let right_format = dwrite.CreateTextFormat(
+        w!("Segoe UI"),
+        None,
+        DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        12.5,
+        w!("nl-NL"),
+    )?;
+    right_format.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+    right_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
 
     let dxgi_factory: IDXGIFactory2 = CreateDXGIFactory1()?;
     let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -1835,6 +2803,9 @@ unsafe fn init_topbar_d2d(
 
     Ok((
         d2d_context,
+        bold_format,
+        regular_format,
+        right_format,
         swap_chain,
         dcomp_device,
         dcomp_target,
@@ -1864,7 +2835,11 @@ unsafe fn bind_swap_chain_target(
     Ok(())
 }
 
-unsafe fn resize_topbar_if_needed(state: &mut TopBarWindowState, new_w: i32, new_h: i32) -> Result<()> {
+unsafe fn resize_topbar_if_needed(
+    state: &mut TopBarWindowState,
+    new_w: i32,
+    new_h: i32,
+) -> Result<()> {
     let w = new_w.max(1);
     let h = new_h.max(1);
     if w == state.width_px && h == state.height_px {
@@ -1930,16 +2905,48 @@ unsafe fn render_topbar_frame(state: &TopBarWindowState) -> Result<()> {
             a: 0.14,
         }
     };
+    let text_primary = if state.settings.dark_mode {
+        D2D1_COLOR_F {
+            r: 0.96,
+            g: 0.97,
+            b: 1.0,
+            a: 0.95,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.07,
+            g: 0.10,
+            b: 0.16,
+            a: 0.95,
+        }
+    };
+    let text_muted = if state.settings.dark_mode {
+        D2D1_COLOR_F {
+            r: 0.84,
+            g: 0.88,
+            b: 0.95,
+            a: 0.80,
+        }
+    } else {
+        D2D1_COLOR_F {
+            r: 0.22,
+            g: 0.28,
+            b: 0.38,
+            a: 0.82,
+        }
+    };
     let accent_color = D2D1_COLOR_F {
         r: 0.28,
         g: 0.56,
         b: 0.98,
-        a: 0.92,
+        a: 0.95,
     };
 
     let bg_brush = ctx.CreateSolidColorBrush(&bg_color, None)?;
     let hairline_brush = ctx.CreateSolidColorBrush(&hairline_color, None)?;
     let accent_brush = ctx.CreateSolidColorBrush(&accent_color, None)?;
+    let primary_brush = ctx.CreateSolidColorBrush(&text_primary, None)?;
+    let muted_brush = ctx.CreateSolidColorBrush(&text_muted, None)?;
 
     ctx.FillRectangle(
         &D2D_RECT_F {
@@ -1960,8 +2967,8 @@ unsafe fn render_topbar_frame(state: &TopBarWindowState) -> Result<()> {
         &hairline_brush,
     );
 
-    // Subtiele macOS-stijl statuspillen links en rechts
-    let left_pill = D2D1_ROUNDED_RECT {
+    // MacDock badge + merk + actieve app links
+    let left_dot = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
             left: 14.0,
             top: (h - 10.0) * 0.5,
@@ -1971,7 +2978,54 @@ unsafe fn render_topbar_frame(state: &TopBarWindowState) -> Result<()> {
         radiusX: 5.0,
         radiusY: 5.0,
     };
-    ctx.FillRoundedRectangle(&left_pill, &accent_brush);
+    ctx.FillRoundedRectangle(&left_dot, &accent_brush);
+
+    let brand_w: Vec<u16> = "MacDock".encode_utf16().collect();
+    ctx.DrawText(
+        &brand_w,
+        &state.bold_format,
+        &D2D_RECT_F {
+            left: 32.0,
+            top: 0.0,
+            right: 112.0,
+            bottom: h,
+        },
+        &primary_brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+
+    let app_w: Vec<u16> = state.active_app_name.encode_utf16().collect();
+    ctx.DrawText(
+        &app_w,
+        &state.regular_format,
+        &D2D_RECT_F {
+            left: 112.0,
+            top: 0.0,
+            right: (w * 0.55).max(200.0),
+            bottom: h,
+        },
+        &muted_brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
+
+    // Rechts: Snelle instellingen + live Nederlandse klok
+    let status_text = format!("Snelle instellingen   |   {}", state.clock_text);
+    let status_w: Vec<u16> = status_text.encode_utf16().collect();
+    ctx.DrawText(
+        &status_w,
+        &state.right_format,
+        &D2D_RECT_F {
+            left: (w - 340.0).max(220.0),
+            top: 0.0,
+            right: (w - 14.0).max(240.0),
+            bottom: h,
+        },
+        &primary_brush,
+        D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        DWRITE_MEASURING_MODE_NATURAL,
+    );
 
     ctx.EndDraw(None, None)?;
     state.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
@@ -2042,6 +3096,45 @@ unsafe fn refresh_topbar_layout(hwnd: HWND, state: &mut TopBarWindowState) {
     }
 }
 
+unsafe fn show_topbar_context_menu(hwnd: HWND) {
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        CMD_TOP_RESTORE_TASKBAR,
+        w!("Windows-taakbalk herstellen"),
+    );
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+    let _ = AppendMenuW(menu, MF_STRING, CMD_TOP_EXIT, w!("MacDock afsluiten"));
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as usize;
+    let _ = DestroyMenu(menu);
+
+    match cmd {
+        CMD_TOP_RESTORE_TASKBAR => restore_all_taskbars_safe(),
+        CMD_TOP_EXIT => {
+            unregister_all_appbars_safe();
+            restore_all_taskbars_safe();
+            PostQuitMessage(0);
+        }
+        _ => {}
+    }
+}
+
 unsafe extern "system" fn topbar_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2074,11 +3167,56 @@ unsafe extern "system" fn topbar_wnd_proc(
     }
 
     match msg {
-        WM_TIMER if !ptr.is_null() && wparam.0 == TIMER_FULLSCREEN_SANITY => {
+        WM_SETCURSOR if !ptr.is_null() => {
+            let state = &*ptr;
+            let cursor_id = if state.hover_right_zone {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE if !ptr.is_null() => {
+            let state = &mut *ptr;
+            let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+            let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / dpi_scale;
+            let w_dip = state.width_px as f32 / dpi_scale;
+            state.hover_right_zone = x_dip >= (w_dip - 320.0);
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP if !ptr.is_null() => {
+            let state = &*ptr;
+            let dpi_scale = (state.monitor.dpi_scale_percent as f32 / 100.0).max(1.0);
+            let x_dip = ((lparam.0 & 0xFFFF) as i16 as f32) / dpi_scale;
+            let w_dip = state.width_px as f32 / dpi_scale;
+            if x_dip >= (w_dip - 150.0) {
+                open_notification_center();
+            } else if x_dip >= (w_dip - 320.0) {
+                open_quick_settings();
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            show_topbar_context_menu(hwnd);
+            return LRESULT(0);
+        }
+        WM_TIMER if !ptr.is_null() && wparam.0 == TIMER_LIVE_TICK => {
             let state = &mut *ptr;
             let fs_active = is_fullscreen_window_on_monitor(hwnd, &state.monitor);
             if fs_active != state.fullscreen_hidden {
                 set_fullscreen_hidden(hwnd, state, fs_active);
+            }
+            let next_clock = format_dutch_clock_now();
+            let next_app = get_foreground_app_label().unwrap_or_else(|| state.active_app_name.clone());
+            if next_clock != state.clock_text || next_app != state.active_app_name {
+                state.clock_text = next_clock;
+                state.active_app_name = next_app;
+                if !state.fullscreen_hidden {
+                    let _ = render_topbar_frame(state);
+                }
             }
             return LRESULT(0);
         }
@@ -2090,6 +3228,8 @@ unsafe extern "system" fn topbar_wnd_proc(
         WM_PAINT if !ptr.is_null() => {
             let state = &*ptr;
             let _ = render_topbar_frame(state);
+            let _ = ValidateRect(hwnd, None);
+            return LRESULT(0);
         }
         WM_DESTROY => {
             if !ptr.is_null() {
