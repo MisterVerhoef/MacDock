@@ -4601,6 +4601,105 @@ ${seededPinsNativeCSharp}
             }
         }
 
+        public static ContextMenu CreateTahoeContextMenu(bool dark)
+        {
+            string bgTop = dark ? "#EB0E1524" : "#F5F7FAFE";
+            string bgBot = dark ? "#F20A0F1C" : "#F5ECF2FA";
+            string borderCol = dark ? "#45FFFFFF" : "#260F172A";
+            string fgCol = dark ? "#F5F8FF" : "#141D2E";
+            string mutedCol = dark ? "#B8C7DC" : "#556478";
+            string hoverBg = "#E62898F0";
+            string sepCol = dark ? "#24FFFFFF" : "#1C0F172A";
+            string checkCol = dark ? "#5CC8FF" : "#0EA5E9";
+            string fresnelCol = dark ? "#78FFFFFF" : "#C8FFFFFF";
+
+            string xaml =
+                "<ContextMenu xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation' " +
+                "xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' " +
+                "HasDropShadow='False' SnapsToDevicePixels='True' FontFamily='Segoe UI Variable Text, Segoe UI' FontSize='12.5' Foreground='" + fgCol + "'>" +
+                "<ContextMenu.Template>" +
+                "<ControlTemplate TargetType='{x:Type ContextMenu}'>" +
+                "<Grid Background='Transparent' Margin='12,8,12,16'>" +
+                "<Border CornerRadius='13' BorderThickness='1' BorderBrush='" + borderCol + "' Padding='6,7,6,7' MinWidth='226'>" +
+                "<Border.Background>" +
+                "<LinearGradientBrush StartPoint='0,0' EndPoint='0.2,1'>" +
+                "<GradientStop Color='" + bgTop + "' Offset='0'/>" +
+                "<GradientStop Color='" + bgBot + "' Offset='1'/>" +
+                "</LinearGradientBrush>" +
+                "</Border.Background>" +
+                "<Border.Effect>" +
+                "<DropShadowEffect BlurRadius='24' ShadowDepth='6' Direction='270' Opacity='0.44' Color='#041028'/>" +
+                "</Border.Effect>" +
+                "<Grid>" +
+                "<Border Height='1.2' VerticalAlignment='Top' Margin='10,-7,10,0' CornerRadius='1' Background='" + fresnelCol + "' Opacity='0.55' IsHitTestVisible='False'/>" +
+                "<StackPanel IsItemsHost='True' KeyboardNavigation.DirectionalNavigation='Cycle'/>" +
+                "</Grid>" +
+                "</Border>" +
+                "</Grid>" +
+                "</ControlTemplate>" +
+                "</ContextMenu.Template>" +
+                "<ContextMenu.Resources>" +
+                "<Style TargetType='{x:Type Separator}'>" +
+                "<Setter Property='Margin' Value='8,5,8,5'/>" +
+                "<Setter Property='Template'>" +
+                "<Setter.Value>" +
+                "<ControlTemplate TargetType='{x:Type Separator}'>" +
+                "<Border Height='1' Background='" + sepCol + "' SnapsToDevicePixels='True'/>" +
+                "</ControlTemplate>" +
+                "</Setter.Value>" +
+                "</Setter>" +
+                "</Style>" +
+                "<Style TargetType='{x:Type MenuItem}'>" +
+                "<Setter Property='Foreground' Value='" + fgCol + "'/>" +
+                "<Setter Property='FontWeight' Value='SemiBold'/>" +
+                "<Setter Property='Padding' Value='10,6.5,10,6.5'/>" +
+                "<Setter Property='Margin' Value='0,1,0,1'/>" +
+                "<Setter Property='Template'>" +
+                "<Setter.Value>" +
+                "<ControlTemplate TargetType='{x:Type MenuItem}'>" +
+                "<Border x:Name='ItemPill' Background='Transparent' CornerRadius='8' Padding='{TemplateBinding Padding}' Margin='{TemplateBinding Margin}' SnapsToDevicePixels='True'>" +
+                "<Grid>" +
+                "<Grid.ColumnDefinitions>" +
+                "<ColumnDefinition Width='18'/>" +
+                "<ColumnDefinition Width='*'/>" +
+                "<ColumnDefinition Width='Auto'/>" +
+                "</Grid.ColumnDefinitions>" +
+                "<TextBlock x:Name='CheckGlyph' Grid.Column='0' Text='&#x2713;' FontSize='11.5' FontWeight='Bold' Foreground='" + checkCol + "' VerticalAlignment='Center' HorizontalAlignment='Left' Visibility='Collapsed'/>" +
+                "<ContentPresenter Grid.Column='1' ContentSource='Header' RecognizesAccessKey='True' VerticalAlignment='Center'/>" +
+                "<TextBlock x:Name='GestureTxt' Grid.Column='2' Text='{TemplateBinding InputGestureText}' Margin='16,0,0,0' FontSize='11' FontWeight='Normal' Foreground='" + mutedCol + "' VerticalAlignment='Center'/>" +
+                "</Grid>" +
+                "</Border>" +
+                "<ControlTemplate.Triggers>" +
+                "<Trigger Property='IsChecked' Value='True'>" +
+                "<Setter TargetName='CheckGlyph' Property='Visibility' Value='Visible'/>" +
+                "</Trigger>" +
+                "<Trigger Property='IsHighlighted' Value='True'>" +
+                "<Setter TargetName='ItemPill' Property='Background' Value='" + hoverBg + "'/>" +
+                "<Setter Property='Foreground' Value='#FFFFFFFF'/>" +
+                "<Setter TargetName='CheckGlyph' Property='Foreground' Value='#FFFFFFFF'/>" +
+                "<Setter TargetName='GestureTxt' Property='Foreground' Value='#DCFFFFFF'/>" +
+                "</Trigger>" +
+                "<Trigger Property='IsEnabled' Value='False'>" +
+                "<Setter Property='Opacity' Value='0.45'/>" +
+                "</Trigger>" +
+                "</ControlTemplate.Triggers>" +
+                "</ControlTemplate>" +
+                "</Setter.Value>" +
+                "</Setter>" +
+                "</Style>" +
+                "</ContextMenu.Resources>" +
+                "</ContextMenu>";
+
+            try
+            {
+                return (ContextMenu)XamlReader.Parse(xaml);
+            }
+            catch
+            {
+                return new ContextMenu();
+            }
+        }
+
         private Border CreateSidebarNavItem(
             string tabId,
             string label,
@@ -6173,7 +6272,7 @@ ${seededPinsNativeCSharp}
                 LaunchApp(app);
             };
 
-            ContextMenu ctx = new ContextMenu();
+            ContextMenu ctx = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
             ctx.Opened += delegate { _suppressDeactivateClose = true; };
             ctx.Closed += delegate { _suppressDeactivateClose = false; };
 
@@ -6258,7 +6357,7 @@ ${seededPinsNativeCSharp}
 
         private void OpenPowerMenu(Border anchor)
         {
-            ContextMenu powerMenu = new ContextMenu();
+            ContextMenu powerMenu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
             powerMenu.PlacementTarget = anchor;
             powerMenu.Placement = PlacementMode.Top;
             powerMenu.Opened += delegate { _suppressDeactivateClose = true; };
@@ -7127,7 +7226,7 @@ ${seededPinsNativeCSharp}
 
         private ContextMenu BuildTopBarBrandMenu()
         {
-            ContextMenu menu = new ContextMenu();
+            ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
 
             MenuItem settingsItem = new MenuItem();
             settingsItem.Header = "MacDock Instellingen...";
@@ -7900,7 +7999,7 @@ ${seededPinsNativeCSharp}
                         else if (_onOpenWindowsStart != null) _onOpenWindowsStart();
                         else ShellInputHelper.OpenStartMenu();
                     });
-                ContextMenu startCtx = new ContextMenu();
+                ContextMenu startCtx = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
                 MenuItem macStartItem = new MenuItem();
                 macStartItem.Header = "MacDock Startmenu openen";
                 macStartItem.Click += delegate
@@ -8271,7 +8370,7 @@ ${seededPinsNativeCSharp}
                 RefreshRunningIndicators(false);
             };
 
-            ContextMenu menu = new ContextMenu();
+            ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
             MenuItem focusItem = new MenuItem();
             focusItem.Header = capturedWin.IsForeground && !capturedWin.IsMinimized
                 ? ("Minimaliseren (" + capturedWin.AppName + ")")
@@ -8418,7 +8517,7 @@ ${seededPinsNativeCSharp}
                 }
             };
 
-            ContextMenu menu = new ContextMenu();
+            ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
             MenuItem openBin = new MenuItem();
             openBin.Header = "Prullenbak openen";
             openBin.Click += delegate { RecycleBinService.OpenRecycleBin(); };
@@ -8714,13 +8813,18 @@ ${seededPinsNativeCSharp}
 
         private ContextMenu BuildDockContextMenu()
         {
-            ContextMenu menu = new ContextMenu();
+            ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
             AppendDockManagementMenuItems(menu);
             return menu;
         }
 
         private void AppendDockManagementMenuItems(ContextMenu menu)
         {
+            MenuItem settingsItem = new MenuItem();
+            settingsItem.Header = "MacDock Instellingen...";
+            settingsItem.Click += delegate(object s, RoutedEventArgs e) { _onOpenSettings(); };
+            menu.Items.Add(settingsItem);
+
             MenuItem addAppItem = new MenuItem();
             addAppItem.Header = "Applicatie toevoegen...";
             addAppItem.Click += delegate(object s, RoutedEventArgs e) { _onOpenAppPicker(); };
@@ -8731,30 +8835,31 @@ ${seededPinsNativeCSharp}
             browseItem.Click += delegate(object s, RoutedEventArgs e) { _onBrowseFiles(); };
             menu.Items.Add(browseItem);
 
-            MenuItem settingsItem = new MenuItem();
-            settingsItem.Header = "MacDock Instellingen...";
-            settingsItem.Click += delegate(object s, RoutedEventArgs e) { _onOpenSettings(); };
-            menu.Items.Add(settingsItem);
-
             menu.Items.Add(new Separator());
 
             MenuItem bottomItem = new MenuItem();
             bottomItem.Header = "Plaatsing: Onderkant";
+            bottomItem.IsCheckable = true;
+            bottomItem.IsChecked = (_settings.Placement == DockPlacement.Bottom);
             bottomItem.Click += delegate(object s, RoutedEventArgs e) { SetPlacement(DockPlacement.Bottom); };
             menu.Items.Add(bottomItem);
 
             MenuItem leftItem = new MenuItem();
             leftItem.Header = "Plaatsing: Links";
+            leftItem.IsCheckable = true;
+            leftItem.IsChecked = (_settings.Placement == DockPlacement.Left);
             leftItem.Click += delegate(object s, RoutedEventArgs e) { SetPlacement(DockPlacement.Left); };
             menu.Items.Add(leftItem);
 
             MenuItem rightItem = new MenuItem();
             rightItem.Header = "Plaatsing: Rechts";
+            rightItem.IsCheckable = true;
+            rightItem.IsChecked = (_settings.Placement == DockPlacement.Right);
             rightItem.Click += delegate(object s, RoutedEventArgs e) { SetPlacement(DockPlacement.Right); };
             menu.Items.Add(rightItem);
 
             MenuItem themeItem = new MenuItem();
-            themeItem.Header = _settings.DarkMode ? "Licht thema" : "Donker thema";
+            themeItem.Header = _settings.DarkMode ? "Wissel naar licht thema" : "Wissel naar donker thema";
             themeItem.Click += delegate(object s, RoutedEventArgs e)
             {
                 _settings.DarkMode = !_settings.DarkMode;
@@ -8766,13 +8871,14 @@ ${seededPinsNativeCSharp}
 
             MenuItem exitItem = new MenuItem();
             exitItem.Header = "MacDock afsluiten";
+            exitItem.InputGestureText = "Ctrl+Shift+Q";
             exitItem.Click += delegate(object s, RoutedEventArgs e) { Application.Current.Shutdown(); };
             menu.Items.Add(exitItem);
         }
 
         private ContextMenu BuildItemContextMenu(DockItem item, int index)
         {
-            ContextMenu menu = new ContextMenu();
+            ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
 
             MenuItem openItem = new MenuItem();
             openItem.Header = "Openen (" + item.DisplayName + ")";

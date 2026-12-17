@@ -2431,5 +2431,1205 @@ unsafe extern "system" fn tooltip_wnd_proc(
 }
 `,
     },
+    {
+      path: 'src/render/d2d_context_menu.rs',
+      language: 'rust',
+      summary: 'macOS Tahoe Liquid Glass rechtermuisklik contextmenu (Direct2D + DirectComposition) met slagschaduw, Fresnel-rand, vectoriconen, inline Dock-positie switcher en sneltoets-badges',
+      content: `use crate::render::glass::{
+    draw_fresnel_light_beam, draw_gradient_tile, draw_soft_drop_shadow, draw_text_line,
+    make_text_format, pt, rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
+};
+use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
+use crate::state::{
+    browse_and_pin_app, current_settings, exit_macdock_cleanly, on_context_menu_closed,
+    open_app_picker_window, open_settings_window, pin_app_path, update_settings,
+    WM_APP_SETTINGS_CHANGED,
+};
+use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
+use crate::win32::monitors::enumerate_monitors;
+use crate::win32::shell_launch::launch_target;
+use crate::win32::system_services::empty_recycle_bin;
+use crate::win32::taskbar::restore_all_taskbars_safe;
+use windows::core::{w, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    ID2D1DeviceContext, ID2D1RenderTarget, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
+};
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SPACE, VK_UP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
+    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
+    SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
+    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const MENU_PAD_X: f32 = 16.0;
+const MENU_PAD_TOP: f32 = 12.0;
+const MENU_PAD_BOTTOM: f32 = 20.0;
+const CARD_W: f32 = 294.0;
+const CARD_RADIUS: f32 = 14.0;
+const HEADER_H: f32 = 38.0;
+const ROW_H: f32 = 32.0;
+const PLACEMENT_BAR_H: f32 = 56.0;
+const SEP_H: f32 = 11.0;
+const INNER_PAD_Y: f32 = 7.0;
+
+#[derive(Clone)]
+pub enum ContextMenuAction {
+    OpenSettings,
+    OpenAppPicker,
+    BrowseApp,
+    MovePlacement(DockPlacement),
+    ToggleDarkMode,
+    ToggleHideTaskbar,
+    RestoreTaskbar,
+    ExitMacDock,
+    UnpinItem(usize),
+    PinRunning { name: String, path: String },
+    OpenTrash,
+    EmptyTrash,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MenuIconKind {
+    Settings,
+    AddApp,
+    Browse,
+    RestoreTaskbar,
+    ToggleTaskbar,
+    Exit,
+    Unpin,
+    Pin,
+    TrashOpen,
+    TrashEmpty,
+    Theme,
+}
+
+#[derive(Clone)]
+pub enum ContextMenuEntry {
+    Item {
+        label: String,
+        shortcut: Option<String>,
+        icon: MenuIconKind,
+        destructive: bool,
+        action: ContextMenuAction,
+    },
+    PlacementBar {
+        current: DockPlacement,
+    },
+    Separator,
+}
+
+struct HitZone {
+    rect: D2D_RECT_F,
+    action: ContextMenuAction,
+    entry_index: usize,
+    segment_index: Option<usize>,
+}
+
+struct ContextMenuState {
+    hwnd: HWND,
+    owner_hwnd: HWND,
+    dpi_scale: f64,
+    settings: DockSettings,
+    header_title: String,
+    header_badge: String,
+    entries: Vec<ContextMenuEntry>,
+    card_rect: D2D_RECT_F,
+    surface: D2dSurface,
+    header_fmt: IDWriteTextFormat,
+    badge_fmt: IDWriteTextFormat,
+    item_fmt: IDWriteTextFormat,
+    shortcut_fmt: IDWriteTextFormat,
+    caption_fmt: IDWriteTextFormat,
+    segment_fmt: IDWriteTextFormat,
+    hits: Vec<HitZone>,
+    hovered_hit: Option<usize>,
+    tracking_mouse: bool,
+}
+
+pub struct TahoeContextMenuWindow {
+    hwnd: HWND,
+}
+
+impl TahoeContextMenuWindow {
+    pub fn create(
+        owner_hwnd: HWND,
+        anchor_x_px: i32,
+        anchor_y_px: i32,
+        header_title: String,
+        header_badge: String,
+        entries: Vec<ContextMenuEntry>,
+        settings: DockSettings,
+    ) -> Result<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = w!("MacDockRustTahoeContextMenu");
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(context_menu_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: arrow,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let monitors = enumerate_monitors();
+            let monitor = monitors
+                .iter()
+                .find(|m| {
+                    anchor_x_px >= m.bounds.left
+                        && anchor_x_px < m.bounds.left + m.bounds.width
+                        && anchor_y_px >= m.bounds.top
+                        && anchor_y_px < m.bounds.top + m.bounds.height
+                })
+                .or_else(|| monitors.iter().find(|m| m.is_primary))
+                .or_else(|| monitors.first());
+
+            let dpi_scale = monitor
+                .map(|m| (m.dpi_scale_percent as f64 / 100.0).max(1.0))
+                .unwrap_or(1.0);
+
+            let card_h = measure_card_height(&entries);
+            let win_w_dip = CARD_W + MENU_PAD_X * 2.0;
+            let win_h_dip = card_h + MENU_PAD_TOP + MENU_PAD_BOTTOM;
+            let card_w_px = (CARD_W as f64 * dpi_scale).round() as i32;
+            let card_h_px = (card_h as f64 * dpi_scale).round() as i32;
+            let win_w_px = (win_w_dip as f64 * dpi_scale).round() as i32;
+            let win_h_px = (win_h_dip as f64 * dpi_scale).round() as i32;
+            let pad_x_px = (MENU_PAD_X as f64 * dpi_scale).round() as i32;
+            let pad_top_px = (MENU_PAD_TOP as f64 * dpi_scale).round() as i32;
+            let edge_margin = (10.0 * dpi_scale).round() as i32;
+
+            let (card_x_px, card_y_px) = if let Some(m) = monitor {
+                let min_x = m.bounds.left + edge_margin;
+                let max_x = (m.bounds.left + m.bounds.width - card_w_px - edge_margin).max(min_x);
+                let raw_x = if anchor_x_px + card_w_px + edge_margin <= m.bounds.left + m.bounds.width
+                {
+                    anchor_x_px + 4
+                } else {
+                    anchor_x_px - card_w_px - 6
+                };
+
+                let min_y = m.bounds.top + edge_margin;
+                let max_y = (m.bounds.top + m.bounds.height - card_h_px - edge_margin).max(min_y);
+                let raw_y = if anchor_y_px + card_h_px + edge_margin <= m.bounds.top + m.bounds.height
+                {
+                    anchor_y_px + 4
+                } else {
+                    anchor_y_px - card_h_px - 6
+                };
+                (raw_x.clamp(min_x, max_x), raw_y.clamp(min_y, max_y))
+            } else {
+                (anchor_x_px, anchor_y_px)
+            };
+
+            let win_x_px = card_x_px - pad_x_px;
+            let win_y_px = card_y_px - pad_top_px;
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("MacDock Menu"),
+                WS_POPUP,
+                win_x_px,
+                win_y_px,
+                win_w_px,
+                win_h_px,
+                None,
+                None,
+                hinstance,
+                None,
+            )?;
+
+            let surface = D2dSurface::create(hwnd, win_w_px as u32, win_h_px as u32, dpi_scale)?;
+            let header_fmt =
+                make_text_format(&surface.dwrite, 13.0, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let badge_fmt =
+                make_text_format(&surface.dwrite, 10.5, 1, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            let item_fmt =
+                make_text_format(&surface.dwrite, 12.4, 1, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let shortcut_fmt =
+                make_text_format(&surface.dwrite, 10.8, 0, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            let caption_fmt =
+                make_text_format(&surface.dwrite, 10.2, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let segment_fmt =
+                make_text_format(&surface.dwrite, 11.6, 1, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            let card_rect = rect_f(
+                MENU_PAD_X,
+                MENU_PAD_TOP,
+                MENU_PAD_X + CARD_W,
+                MENU_PAD_TOP + card_h,
+            );
+
+            let mut st = Box::new(ContextMenuState {
+                hwnd,
+                owner_hwnd,
+                dpi_scale,
+                settings,
+                header_title,
+                header_badge,
+                entries,
+                card_rect,
+                surface,
+                header_fmt,
+                badge_fmt,
+                item_fmt,
+                shortcut_fmt,
+                caption_fmt,
+                segment_fmt,
+                hits: Vec::new(),
+                hovered_hit: None,
+                tracking_mouse: false,
+            });
+
+            st.apply_backdrop();
+            st.rebuild_hit_zones();
+            st.render();
+
+            let raw = Box::into_raw(st);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+impl Drop for TahoeContextMenuWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn measure_card_height(entries: &[ContextMenuEntry]) -> f32 {
+    let mut h = HEADER_H + INNER_PAD_Y * 2.0;
+    for entry in entries {
+        h += match entry {
+            ContextMenuEntry::Item { .. } => ROW_H + 2.0,
+            ContextMenuEntry::PlacementBar { .. } => PLACEMENT_BAR_H,
+            ContextMenuEntry::Separator => SEP_H,
+        };
+    }
+    h
+}
+
+impl ContextMenuState {
+    unsafe fn apply_backdrop(&self) {
+        let tint = resolve_tint_rgb(
+            &self.settings.dock_tint,
+            &self.settings.custom_tint_hex,
+            self.settings.dark_mode,
+        );
+        apply_window_backdrop(
+            self.hwnd,
+            BackdropMode::ClearTransparent,
+            &self.settings.glass_material,
+            self.settings.dark_mode,
+            false,
+            tint,
+        );
+    }
+
+    fn rebuild_hit_zones(&mut self) {
+        self.hits.clear();
+        let card = self.card_rect;
+        let mut y = card.top + HEADER_H + INNER_PAD_Y;
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            match entry {
+                ContextMenuEntry::Item { action, .. } => {
+                    let r = rect_f(card.left + 7.0, y, card.right - 7.0, y + ROW_H);
+                    self.hits.push(HitZone {
+                        rect: r,
+                        action: action.clone(),
+                        entry_index: idx,
+                        segment_index: None,
+                    });
+                    y += ROW_H + 2.0;
+                }
+                ContextMenuEntry::PlacementBar { .. } => {
+                    let tray_l = card.left + 10.0;
+                    let tray_r = card.right - 10.0;
+                    let seg_y0 = y + 21.0;
+                    let seg_y1 = y + 49.0;
+                    let seg_w = (tray_r - tray_l - 8.0) / 3.0;
+                    let placements = [
+                        DockPlacement::Bottom,
+                        DockPlacement::Left,
+                        DockPlacement::Right,
+                    ];
+                    for (si, pl) in placements.iter().enumerate() {
+                        let sx = tray_l + 2.0 + si as f32 * (seg_w + 2.0);
+                        let sr = rect_f(sx, seg_y0, sx + seg_w, seg_y1);
+                        self.hits.push(HitZone {
+                            rect: sr,
+                            action: ContextMenuAction::MovePlacement(*pl),
+                            entry_index: idx,
+                            segment_index: Some(si),
+                        });
+                    }
+                    y += PLACEMENT_BAR_H;
+                }
+                ContextMenuEntry::Separator => {
+                    y += SEP_H;
+                }
+            }
+        }
+    }
+
+    fn hit_test(&self, x: f32, y: f32) -> Option<usize> {
+        for (i, h) in self.hits.iter().enumerate() {
+            if rect_contains(h.rect, x, y) {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    fn step_keyboard_selection(&mut self, delta: isize) {
+        if self.hits.is_empty() {
+            return;
+        }
+        let len = self.hits.len() as isize;
+        let next = match self.hovered_hit {
+            Some(cur) => (cur as isize + delta).rem_euclid(len) as usize,
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    self.hits.len() - 1
+                }
+            }
+        };
+        self.hovered_hit = Some(next);
+    }
+
+    unsafe fn render(&self) {
+        let ctx = &self.surface.d2d_context;
+        let dark = self.settings.dark_mode;
+        let is_liquid = self
+            .settings
+            .glass_material
+            .eq_ignore_ascii_case("liquid-glass");
+        let card = self.card_rect;
+
+        ctx.BeginDraw();
+        ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+
+        // 1. Zwevende slagschaduw (minimaal 'soft', of 'deep' bij diepe schaduw-instelling)
+        let shadow_mode = if self.settings.shadow_intensity.eq_ignore_ascii_case("deep") {
+            "deep"
+        } else {
+            "soft"
+        };
+        draw_soft_drop_shadow(ctx, card, CARD_RADIUS, is_liquid, shadow_mode);
+
+        // 2. Tahoe Liquid Glass menupaneel (diep saffierglas gemengd met gekozen glastint)
+        let (tr, tg, tb) = resolve_tint_rgb(
+            &self.settings.dock_tint,
+            &self.settings.custom_tint_hex,
+            dark,
+        );
+        let eff_op = (self.settings.opacity as f32).clamp(0.55, 0.98);
+        let (base_r, base_g, base_b, top_a, bot_a) = if dark {
+            (
+                (14.0 / 255.0) * 0.72 + tr * 0.28,
+                (21.0 / 255.0) * 0.72 + tg * 0.28,
+                (36.0 / 255.0) * 0.72 + tb * 0.28,
+                (0.86 + (eff_op - 0.55) * 0.20).clamp(0.86, 0.95),
+                (0.91 + (eff_op - 0.55) * 0.14).clamp(0.91, 0.97),
+            )
+        } else {
+            (
+                (246.0 / 255.0) * 0.76 + tr * 0.24,
+                (249.0 / 255.0) * 0.76 + tg * 0.24,
+                (254.0 / 255.0) * 0.76 + tb * 0.24,
+                (0.90 + (eff_op - 0.55) * 0.14).clamp(0.90, 0.96),
+                (0.93 + (eff_op - 0.55) * 0.10).clamp(0.93, 0.98),
+            )
+        };
+
+        let card_rr = D2D1_ROUNDED_RECT {
+            rect: card,
+            radiusX: CARD_RADIUS,
+            radiusY: CARD_RADIUS,
+        };
+        let bg_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(base_r, base_g, base_b, top_a),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(
+                    (base_r * 0.88).clamp(0.0, 1.0),
+                    (base_g * 0.88).clamp(0.0, 1.0),
+                    (base_b * 0.92).clamp(0.0, 1.0),
+                    bot_a,
+                ),
+            },
+        ];
+        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &bg_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(card.left, card.top),
+                endPoint: pt(card.left + 48.0, card.bottom),
+            };
+            if let Ok(gb) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                ctx.FillRoundedRectangle(&card_rr, &gb);
+            }
+        }
+
+        // Subtiele optische Liquid Glass specular glans en onderste caustiek
+        if is_liquid {
+            let sheen_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(1.0, 1.0, 1.0, if dark { 0.13 } else { 0.36 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.22,
+                    color: rgba(1.0, 1.0, 1.0, 0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.78,
+                    color: rgba(0.49, 0.83, 0.99, 0.0),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(0.40, 0.91, 0.98, if dark { 0.08 } else { 0.12 }),
+                },
+            ];
+            if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                ctx,
+                &sheen_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let cx = (card.left + card.right) * 0.5;
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(cx, card.top),
+                    endPoint: pt(cx, card.bottom),
+                };
+                if let Ok(sb) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                    ctx.FillRoundedRectangle(&card_rr, &sb);
+                }
+            }
+        }
+
+        // Bovenste Fresnel lichtstraal
+        draw_fresnel_light_beam(
+            ctx,
+            card.left + CARD_RADIUS,
+            card.right - CARD_RADIUS,
+            card.top + 1.0,
+            1.35,
+            dark,
+        );
+
+        // Buitenste chromatische glasrand + subtiele binnenste glansrand
+        let outer_rr = D2D1_ROUNDED_RECT {
+            rect: rect_f(
+                card.left + 0.6,
+                card.top + 0.6,
+                card.right - 0.6,
+                card.bottom - 0.6,
+            ),
+            radiusX: CARD_RADIUS,
+            radiusY: CARD_RADIUS,
+        };
+        if is_liquid {
+            let rim_stops = [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(1.0, 1.0, 1.0, if dark { 0.42 } else { 0.86 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.36,
+                    color: rgba(0.73, 0.90, 0.99, if dark { 0.32 } else { 0.55 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.68,
+                    color: rgba(1.0, 1.0, 1.0, if dark { 0.18 } else { 0.48 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.88,
+                    color: rgba(0.91, 0.47, 0.98, if dark { 0.24 } else { 0.34 }),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(0.40, 0.91, 0.98, if dark { 0.36 } else { 0.50 }),
+                },
+            ];
+            if let Ok(rsc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                ctx,
+                &rim_stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            ) {
+                let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: pt(card.left, card.top),
+                    endPoint: pt(card.right, card.bottom),
+                };
+                if let Ok(rb) = ctx.CreateLinearGradientBrush(&props, None, &rsc) {
+                    ctx.DrawRoundedRectangle(&outer_rr, &rb, 1.15, None);
+                }
+            }
+        } else {
+            let rim_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.22)
+            } else {
+                rgba(0.08, 0.14, 0.24, 0.16)
+            };
+            if let Ok(rb) = ctx.CreateSolidColorBrush(&rim_col, None) {
+                ctx.DrawRoundedRectangle(&outer_rr, &rb, 1.0, None);
+            }
+        }
+
+        let fg = if dark {
+            rgba(0.96, 0.98, 1.0, 0.96)
+        } else {
+            rgba(0.08, 0.12, 0.18, 0.95)
+        };
+        let muted = if dark {
+            rgba(0.74, 0.83, 0.94, 0.72)
+        } else {
+            rgba(0.28, 0.35, 0.46, 0.78)
+        };
+        let sep_col = if dark {
+            rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            rgba(0.08, 0.14, 0.24, 0.10)
+        };
+
+        // 3. Header balk (MacDock-gem + titel + subtiele context-badge)
+        let gem_rect = rect_f(
+            card.left + 13.0,
+            card.top + 11.0,
+            card.left + 29.0,
+            card.top + 27.0,
+        );
+        draw_gradient_tile(
+            ctx,
+            gem_rect,
+            4.5,
+            rgba(0.22, 0.74, 0.97, 0.98),
+            rgba(0.51, 0.55, 0.97, 0.98),
+        );
+        draw_text_line(
+            ctx,
+            &self.header_fmt,
+            &self.header_title,
+            rect_f(
+                card.left + 36.0,
+                card.top + 4.0,
+                card.right - 92.0,
+                card.top + HEADER_H - 2.0,
+            ),
+            fg,
+        );
+        if !self.header_badge.is_empty() {
+            draw_text_line(
+                ctx,
+                &self.badge_fmt,
+                &self.header_badge,
+                rect_f(
+                    card.right - 96.0,
+                    card.top + 4.0,
+                    card.right - 13.0,
+                    card.top + HEADER_H - 2.0,
+                ),
+                muted,
+            );
+        }
+        if let Ok(sb) = ctx.CreateSolidColorBrush(&sep_col, None) {
+            ctx.DrawLine(
+                pt(card.left + 10.0, card.top + HEADER_H),
+                pt(card.right - 10.0, card.top + HEADER_H),
+                &sb,
+                1.0,
+                None,
+            );
+        }
+
+        // 4. Menu-items, Dock-positie switcher en scheidingslijnen
+        let hovered_entry = self.hovered_hit.and_then(|hi| self.hits.get(hi));
+        let mut y = card.top + HEADER_H + INNER_PAD_Y;
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            match entry {
+                ContextMenuEntry::Item {
+                    label,
+                    shortcut,
+                    icon,
+                    destructive,
+                    ..
+                } => {
+                    let r = rect_f(card.left + 7.0, y, card.right - 7.0, y + ROW_H);
+                    let is_hovered = hovered_entry
+                        .map(|h| h.entry_index == idx && h.segment_index.is_none())
+                        .unwrap_or(false);
+
+                    if is_hovered {
+                        let hover_bg = if *destructive {
+                            rgba(0.88, 0.22, 0.34, 0.90)
+                        } else {
+                            rgba(0.16, 0.60, 0.95, 0.90)
+                        };
+                        let hover_rr = D2D1_ROUNDED_RECT {
+                            rect: r,
+                            radiusX: 8.5,
+                            radiusY: 8.5,
+                        };
+                        if let Ok(hb) = ctx.CreateSolidColorBrush(&hover_bg, None) {
+                            ctx.FillRoundedRectangle(&hover_rr, &hb);
+                        }
+                        if let Ok(hr) =
+                            ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.28), None)
+                        {
+                            ctx.DrawRoundedRectangle(&hover_rr, &hr, 0.9, None);
+                        }
+                    }
+
+                    let text_col = if is_hovered {
+                        rgba(1.0, 1.0, 1.0, 0.98)
+                    } else if *destructive {
+                        if dark {
+                            rgba(0.99, 0.48, 0.56, 0.96)
+                        } else {
+                            rgba(0.84, 0.14, 0.26, 0.96)
+                        }
+                    } else {
+                        fg
+                    };
+
+                    let icon_col = if is_hovered {
+                        rgba(1.0, 1.0, 1.0, 0.98)
+                    } else if *destructive {
+                        text_col
+                    } else if matches!(icon, MenuIconKind::Settings | MenuIconKind::AddApp | MenuIconKind::Pin) {
+                        if dark {
+                            rgba(0.36, 0.78, 0.99, 0.95)
+                        } else {
+                            rgba(0.10, 0.50, 0.88, 0.95)
+                        }
+                    } else {
+                        muted
+                    };
+
+                    let icon_cx = r.left + 17.0;
+                    let icon_cy = (r.top + r.bottom) * 0.5;
+                    draw_menu_icon(ctx, *icon, icon_cx, icon_cy, icon_col);
+
+                    let right_edge = if shortcut.is_some() {
+                        r.right - 92.0
+                    } else {
+                        r.right - 10.0
+                    };
+                    draw_text_line(
+                        ctx,
+                        &self.item_fmt,
+                        label,
+                        rect_f(r.left + 34.0, r.top, right_edge, r.bottom),
+                        text_col,
+                    );
+
+                    if let Some(sc_text) = shortcut {
+                        let sc_col = if is_hovered {
+                            rgba(1.0, 1.0, 1.0, 0.86)
+                        } else {
+                            muted
+                        };
+                        draw_text_line(
+                            ctx,
+                            &self.shortcut_fmt,
+                            sc_text,
+                            rect_f(r.right - 94.0, r.top, r.right - 10.0, r.bottom),
+                            sc_col,
+                        );
+                    }
+
+                    y += ROW_H + 2.0;
+                }
+                ContextMenuEntry::PlacementBar { current } => {
+                    draw_text_line(
+                        ctx,
+                        &self.caption_fmt,
+                        "DOCK-POSITIE",
+                        rect_f(card.left + 14.0, y + 1.0, card.right - 14.0, y + 17.0),
+                        muted,
+                    );
+
+                    let tray_rect = rect_f(card.left + 10.0, y + 19.0, card.right - 10.0, y + 51.0);
+                    let tray_bg = if dark {
+                        rgba(1.0, 1.0, 1.0, 0.06)
+                    } else {
+                        rgba(0.08, 0.14, 0.24, 0.07)
+                    };
+                    if let Ok(tb) = ctx.CreateSolidColorBrush(&tray_bg, None) {
+                        ctx.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: tray_rect,
+                                radiusX: 9.0,
+                                radiusY: 9.0,
+                            },
+                            &tb,
+                        );
+                    }
+
+                    let seg_w = (tray_rect.right - tray_rect.left - 8.0) / 3.0;
+                    let options = [
+                        ("Onder", DockPlacement::Bottom),
+                        ("Links", DockPlacement::Left),
+                        ("Rechts", DockPlacement::Right),
+                    ];
+                    for (si, (lbl, pl)) in options.iter().enumerate() {
+                        let sx = tray_rect.left + 2.0 + si as f32 * (seg_w + 2.0);
+                        let sr = rect_f(sx, tray_rect.top + 2.0, sx + seg_w, tray_rect.bottom - 2.0);
+                        let active = *current == *pl;
+                        let hovered = hovered_entry
+                            .map(|h| h.entry_index == idx && h.segment_index == Some(si))
+                            .unwrap_or(false);
+
+                        if active || hovered {
+                            let bg = if active {
+                                rgba(0.16, 0.60, 0.95, 0.92)
+                            } else if dark {
+                                rgba(1.0, 1.0, 1.0, 0.13)
+                            } else {
+                                rgba(0.08, 0.14, 0.24, 0.12)
+                            };
+                            let srr = D2D1_ROUNDED_RECT {
+                                rect: sr,
+                                radiusX: 7.0,
+                                radiusY: 7.0,
+                            };
+                            if let Ok(sb) = ctx.CreateSolidColorBrush(&bg, None) {
+                                ctx.FillRoundedRectangle(&srr, &sb);
+                            }
+                            if active {
+                                if let Ok(rb) =
+                                    ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.32), None)
+                                {
+                                    ctx.DrawRoundedRectangle(&srr, &rb, 0.85, None);
+                                }
+                            }
+                        }
+
+                        draw_text_line(
+                            ctx,
+                            &self.segment_fmt,
+                            lbl,
+                            sr,
+                            if active {
+                                rgba(1.0, 1.0, 1.0, 0.98)
+                            } else if hovered {
+                                fg
+                            } else {
+                                muted
+                            },
+                        );
+                    }
+
+                    y += PLACEMENT_BAR_H;
+                }
+                ContextMenuEntry::Separator => {
+                    let sy = y + SEP_H * 0.5;
+                    if let Ok(sb) = ctx.CreateSolidColorBrush(&sep_col, None) {
+                        ctx.DrawLine(
+                            pt(card.left + 12.0, sy),
+                            pt(card.right - 12.0, sy),
+                            &sb,
+                            1.0,
+                            None,
+                        );
+                    }
+                    y += SEP_H;
+                }
+            }
+        }
+
+        let _ = ctx.EndDraw(None, None);
+        self.surface.present();
+    }
+}
+
+unsafe fn draw_menu_icon(
+    ctx: &ID2D1DeviceContext,
+    kind: MenuIconKind,
+    cx: f32,
+    cy: f32,
+    color: D2D1_COLOR_F,
+) {
+    let Ok(brush) = ctx.CreateSolidColorBrush(&color, None) else {
+        return;
+    };
+    match kind {
+        MenuIconKind::Settings => {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 4.2,
+                    radiusY: 4.2,
+                },
+                &brush,
+                1.4,
+                None,
+            );
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 1.5,
+                    radiusY: 1.5,
+                },
+                &brush,
+            );
+            for i in 0..6 {
+                let ang = (i as f32) * std::f32::consts::PI / 3.0;
+                ctx.DrawLine(
+                    pt(cx + ang.cos() * 4.5, cy + ang.sin() * 4.5),
+                    pt(cx + ang.cos() * 6.3, cy + ang.sin() * 6.3),
+                    &brush,
+                    1.5,
+                    None,
+                );
+            }
+        }
+        MenuIconKind::AddApp => {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(cx - 5.5, cy - 5.5, cx + 5.5, cy + 5.5),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+            ctx.DrawLine(pt(cx - 2.8, cy), pt(cx + 2.8, cy), &brush, 1.5, None);
+            ctx.DrawLine(pt(cx, cy - 2.8), pt(cx, cy + 2.8), &brush, 1.5, None);
+        }
+        MenuIconKind::Browse => {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(cx - 6.0, cy - 3.5, cx + 6.0, cy + 5.0),
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+            ctx.DrawLine(pt(cx - 5.5, cy - 3.5), pt(cx - 1.5, cy - 5.5), &brush, 1.35, None);
+            ctx.DrawLine(pt(cx - 1.5, cy - 5.5), pt(cx + 1.0, cy - 3.5), &brush, 1.35, None);
+        }
+        MenuIconKind::RestoreTaskbar | MenuIconKind::ToggleTaskbar => {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(cx - 6.0, cy - 4.8, cx + 6.0, cy + 4.8),
+                    radiusX: 2.0,
+                    radiusY: 2.0,
+                },
+                &brush,
+                1.3,
+                None,
+            );
+            ctx.DrawLine(pt(cx - 5.5, cy + 2.0), pt(cx + 5.5, cy + 2.0), &brush, 1.5, None);
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy + 3.4),
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                &brush,
+            );
+        }
+        MenuIconKind::Exit => {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy + 0.5),
+                    radiusX: 4.8,
+                    radiusY: 4.8,
+                },
+                &brush,
+                1.4,
+                None,
+            );
+            ctx.DrawLine(pt(cx, cy - 6.0), pt(cx, cy - 0.5), &brush, 1.6, None);
+        }
+        MenuIconKind::Unpin => {
+            ctx.DrawLine(pt(cx - 4.2, cy - 4.2), pt(cx + 4.2, cy + 4.2), &brush, 1.6, None);
+            ctx.DrawLine(pt(cx + 4.2, cy - 4.2), pt(cx - 4.2, cy + 4.2), &brush, 1.6, None);
+        }
+        MenuIconKind::Pin => {
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy - 2.6),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                },
+                &brush,
+            );
+            ctx.DrawLine(pt(cx, cy + 0.2), pt(cx, cy + 5.8), &brush, 1.6, None);
+        }
+        MenuIconKind::TrashOpen | MenuIconKind::TrashEmpty => {
+            ctx.DrawLine(pt(cx - 5.5, cy - 3.8), pt(cx + 5.5, cy - 3.8), &brush, 1.4, None);
+            ctx.DrawLine(pt(cx - 2.2, cy - 5.6), pt(cx + 2.2, cy - 5.6), &brush, 1.4, None);
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(cx - 4.4, cy - 3.4, cx + 4.4, cy + 5.2),
+                    radiusX: 1.6,
+                    radiusY: 1.6,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+            ctx.DrawLine(pt(cx - 1.5, cy - 1.0), pt(cx - 1.5, cy + 3.0), &brush, 1.1, None);
+            ctx.DrawLine(pt(cx + 1.5, cy - 1.0), pt(cx + 1.5, cy + 3.0), &brush, 1.1, None);
+        }
+        MenuIconKind::Theme => {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 4.8,
+                    radiusY: 4.8,
+                },
+                &brush,
+                1.4,
+                None,
+            );
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx - 1.2, cy),
+                    radiusX: 2.2,
+                    radiusY: 2.2,
+                },
+                &brush,
+            );
+        }
+    }
+}
+
+fn execute_context_menu_action(action: ContextMenuAction, owner_hwnd: HWND) {
+    match action {
+        ContextMenuAction::OpenSettings => open_settings_window(),
+        ContextMenuAction::OpenAppPicker => open_app_picker_window(),
+        ContextMenuAction::BrowseApp => browse_and_pin_app(owner_hwnd),
+        ContextMenuAction::MovePlacement(pl) => {
+            update_settings(|s| s.move_with_floating_margin(pl));
+        }
+        ContextMenuAction::ToggleDarkMode => {
+            update_settings(|s| s.dark_mode = !s.dark_mode);
+        }
+        ContextMenuAction::ToggleHideTaskbar => {
+            update_settings(|s| s.hide_windows_taskbar = !s.hide_windows_taskbar);
+        }
+        ContextMenuAction::RestoreTaskbar => {
+            restore_all_taskbars_safe();
+            update_settings(|s| s.hide_windows_taskbar = false);
+        }
+        ContextMenuAction::ExitMacDock => exit_macdock_cleanly(),
+        ContextMenuAction::UnpinItem(pidx) => {
+            update_settings(|s| {
+                if pidx < s.pinned_items.len() {
+                    s.pinned_items.remove(pidx);
+                }
+            });
+        }
+        ContextMenuAction::PinRunning { name, path } => {
+            pin_app_path(&path, Some(&name));
+        }
+        ContextMenuAction::OpenTrash => {
+            launch_target("shell:RecycleBinFolder", None, None);
+        }
+        ContextMenuAction::EmptyTrash => {
+            empty_recycle_bin(owner_hwnd);
+            if !owner_hwnd.0.is_null() {
+                unsafe {
+                    let _ = PostMessageW(owner_hwnd, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn context_menu_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ContextMenuState;
+    match msg {
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+                    let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (sx - rc.left) as f32 / dpi;
+                    let ly = (sy - rc.top) as f32 / dpi;
+                    if rect_contains(st.card_rect, lx, ly) {
+                        return LRESULT(1); // HTCLIENT
+                    }
+                    return LRESULT(-1); // HTTRANSPARENT
+                }
+            }
+            LRESULT(1)
+        }
+        WM_SETCURSOR => {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            if !ptr.is_null() {
+                (*ptr).render();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CHANGED => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.settings = current_settings();
+                st.apply_backdrop();
+                st.render();
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) == 0 {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.tracking_mouse = true;
+                }
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                let next = st.hit_test(x, y);
+                if next != st.hovered_hit {
+                    st.hovered_hit = next;
+                    st.render();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_CODE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.tracking_mouse = false;
+                if st.hovered_hit.is_some() {
+                    st.hovered_hit = None;
+                    st.render();
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                let picked = st.hit_test(x, y).map(|i| (st.hits[i].action.clone(), st.owner_hwnd));
+                if let Some((action, owner)) = picked {
+                    let _ = DestroyWindow(hwnd);
+                    execute_context_menu_action(action, owner);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => LRESULT(0),
+        WM_KEYDOWN => {
+            if !ptr.is_null() {
+                if wparam.0 == VK_ESCAPE.0 as usize {
+                    let _ = DestroyWindow(hwnd);
+                } else if wparam.0 == VK_DOWN.0 as usize {
+                    let st = &mut *ptr;
+                    st.step_keyboard_selection(1);
+                    st.render();
+                } else if wparam.0 == VK_UP.0 as usize {
+                    let st = &mut *ptr;
+                    st.step_keyboard_selection(-1);
+                    st.render();
+                } else if wparam.0 == VK_RETURN.0 as usize || wparam.0 == VK_SPACE.0 as usize {
+                    let st = &*ptr;
+                    let picked = st
+                        .hovered_hit
+                        .and_then(|i| st.hits.get(i))
+                        .map(|h| (h.action.clone(), st.owner_hwnd));
+                    if let Some((action, owner)) = picked {
+                        let _ = DestroyWindow(hwnd);
+                        execute_context_menu_action(action, owner);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            on_context_menu_closed();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+`,
+    },
   ];
 }

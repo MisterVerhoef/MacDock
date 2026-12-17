@@ -900,7 +900,8 @@ mod tests {
       path: 'src/state.rs',
       language: 'rust',
       summary: 'Centrale UI-thread AppController voor live synchronisatie tussen Dock, Bovenbalk, Tahoe Instellingen, Startmenu en App-kiezer',
-      content: `use crate::render::d2d_dock::D2dDockWindow;
+      content: `use crate::render::d2d_context_menu::{ContextMenuEntry, TahoeContextMenuWindow};
+use crate::render::d2d_dock::D2dDockWindow;
 use crate::render::d2d_popovers::{
     AppPickerWindow, DockTooltipWindow, MacDockStartMenuWindow,
 };
@@ -929,6 +930,7 @@ pub struct AppController {
     pub settings_window: Option<TahoeSettingsWindow>,
     pub start_menu_window: Option<MacDockStartMenuWindow>,
     pub app_picker_window: Option<AppPickerWindow>,
+    pub context_menu_window: Option<TahoeContextMenuWindow>,
     pub tooltip_window: Option<DockTooltipWindow>,
     pub cached_candidates: Vec<AppCandidate>,
     pub last_monitor_key: String,
@@ -955,6 +957,7 @@ pub fn init_controller(settings: DockSettings) {
             settings_window: None,
             start_menu_window: None,
             app_picker_window: None,
+            context_menu_window: None,
             tooltip_window: None,
             cached_candidates: candidates,
             last_monitor_key: monitor_key,
@@ -968,6 +971,7 @@ pub fn shutdown_controller() {
     let taken = CONTROLLER.with(|slot| slot.borrow_mut().take());
     if let Some(mut ctrl) = taken {
         ctrl.tooltip_window = None;
+        ctrl.context_menu_window = None;
         ctrl.start_menu_window = None;
         ctrl.app_picker_window = None;
         ctrl.settings_window = None;
@@ -1094,6 +1098,9 @@ where
         }
         if let Some(ref ap) = ctrl.app_picker_window {
             handles.push(ap.hwnd());
+        }
+        if let Some(ref cm) = ctrl.context_menu_window {
+            handles.push(cm.hwnd());
         }
         (
             needs_rebuild,
@@ -1268,6 +1275,58 @@ pub fn on_app_picker_closed() {
             }
         }
     });
+}
+
+pub fn open_context_menu(
+    owner_hwnd: HWND,
+    anchor_x_px: i32,
+    anchor_y_px: i32,
+    header_title: String,
+    header_badge: String,
+    entries: Vec<ContextMenuEntry>,
+) {
+    let existing = CONTROLLER.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|ctrl| ctrl.context_menu_window.take())
+    });
+    drop(existing);
+
+    let settings = current_settings();
+    if let Ok(win) = TahoeContextMenuWindow::create(
+        owner_hwnd,
+        anchor_x_px,
+        anchor_y_px,
+        header_title,
+        header_badge,
+        entries,
+        settings,
+    ) {
+        CONTROLLER.with(|slot| {
+            if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                ctrl.context_menu_window = Some(win);
+            }
+        });
+    }
+}
+
+pub fn on_context_menu_closed() {
+    CONTROLLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(ctrl) = guard.as_mut() {
+                ctrl.context_menu_window = None;
+            }
+        }
+    });
+}
+
+pub fn is_context_menu_open() -> bool {
+    CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|c| c.context_menu_window.is_some())
+            .unwrap_or(false)
+    })
 }
 
 pub fn browse_and_pin_app(owner: HWND) {

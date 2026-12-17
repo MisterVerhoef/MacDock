@@ -113,10 +113,11 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
     nativeCs.content.includes('CreateCloseTitlebarButton') &&
       nativeCs.content.includes('Key.Escape') &&
       nativeCs.content.includes('CreateTahoeScrollBarStyle') &&
+      nativeCs.content.includes('CreateTahoeContextMenu') &&
       nativeCs.content.includes('XamlReader.Parse') &&
       nativeCs.content.includes('PART_Track') &&
       nativeCs.content.includes('ThumbPill'),
-    'NativeSettingsWindow must include crisp X close button, Escape close handler, and thin translucent arrowless scrollbar style',
+    'NativeSettingsWindow must include crisp X close button, Escape close handler, Tahoe context menu style, and thin translucent arrowless scrollbar style',
   );
   assert.equal(
     nativeCs.content.includes('LineUpCommand') || nativeCs.content.includes('LineDownCommand'),
@@ -290,6 +291,7 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'src/win32/shell_overlay.rs',
     'src/render/mod.rs',
     'src/render/glass.rs',
+    'src/render/d2d_context_menu.rs',
     'src/render/d2d_dock.rs',
     'src/render/d2d_topbar.rs',
     'src/render/d2d_settings.rs',
@@ -326,6 +328,7 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
 
   const backdropRs = rustFiles.find((f) => f.path === 'src/win32/backdrop.rs')!.content;
   const glassRs = rustFiles.find((f) => f.path === 'src/render/glass.rs')!.content;
+  const d2dContextMenu = rustFiles.find((f) => f.path === 'src/render/d2d_context_menu.rs')!.content;
   const d2dDock = rustFiles.find((f) => f.path === 'src/render/d2d_dock.rs')!.content;
   const d2dSettings = rustFiles.find((f) => f.path === 'src/render/d2d_settings.rs')!.content;
   const d2dPopovers = rustFiles.find((f) => f.path === 'src/render/d2d_popovers.rs')!.content;
@@ -358,8 +361,12 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       d2dDock.includes('open_settings_window') &&
       d2dDock.includes('open_app_picker_window') &&
       d2dDock.includes('toggle_start_menu_window') &&
-      d2dDock.includes('TrackPopupMenu'),
-    'd2d_dock.rs must include Acrylic Liquid Glass, icon extraction, drag-and-drop, Start Menu, App Picker, Settings button, and context menu',
+      d2dDock.includes('open_context_menu') &&
+      d2dContextMenu.includes('TahoeContextMenuWindow') &&
+      d2dContextMenu.includes('ContextMenuEntry::PlacementBar') &&
+      d2dContextMenu.includes('draw_soft_drop_shadow') &&
+      d2dContextMenu.includes('draw_fresnel_light_beam'),
+    'd2d_dock.rs and d2d_context_menu.rs must include Acrylic Liquid Glass, icon extraction, drag-and-drop, Start Menu, App Picker, Settings button, and styled Tahoe Liquid Glass context menu',
   );
   assert.ok(
     d2dSettings.includes('TahoeSettingsWindow') &&
