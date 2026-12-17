@@ -7,15 +7,16 @@ export function buildRustRenderWindowsFiles(): RustProjectFile[] {
       language: 'rust',
       summary: 'macOS Tahoe Liquid Glass Instellingen-venster (Direct2D + Windows 11 Acrylic) met 4 tabs, 6 presets, sliders, toggles, tint-swatches en live mini-Dock preview',
       content: `use crate::render::glass::{
-    draw_liquid_glass_panel, draw_mini_dock_preview, draw_slider_bar, draw_text_line,
-    draw_toggle_switch, make_text_format, pt, rect_contains, rect_f, rgba, D2dSurface,
+    draw_gradient_tile, draw_mini_dock_preview, draw_slider_bar, draw_tahoe_window_surface,
+    draw_text_line, draw_toggle_switch, make_text_format, pt, rect_contains, rect_f, rgba,
+    D2dSurface,
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
     current_settings, on_settings_window_closed, open_app_picker_window, update_settings,
     WM_APP_SETTINGS_CHANGED,
 };
-use crate::win32::backdrop::apply_window_backdrop;
+use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
 use crate::win32::taskbar::restore_all_taskbars_safe;
 use windows::core::{w, Result};
@@ -251,11 +252,8 @@ impl SettingsState {
         );
         apply_window_backdrop(
             self.hwnd,
-            if self.settings.glass_material.eq_ignore_ascii_case("solid") {
-                "frosted"
-            } else {
-                &self.settings.glass_material
-            },
+            BackdropMode::NativeRoundNoBlur,
+            &self.settings.glass_material,
             self.settings.dark_mode,
             true,
             tint,
@@ -323,24 +321,14 @@ impl SettingsState {
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-        // Hoofd Tahoe Liquid Glass vensterpaneel
-        let mut window_glass = self.settings.clone();
-        if window_glass.glass_material.eq_ignore_ascii_case("solid") {
-            window_glass.glass_material = "frosted".to_string();
-        }
-        draw_liquid_glass_panel(
-            ctx,
-            rect_f(0.0, 0.0, WIN_W_DIP, WIN_H_DIP),
-            16.0,
-            &window_glass,
-            1.0,
-        );
+        // Hoofd macOS Tahoe Liquid Glass vensteroppervlak (diep saffierglas + Fresnel lichtstraal)
+        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, WIN_W_DIP, WIN_H_DIP), 16.0, dark, false);
 
-        // Linker zijbalk paneel
+        // Linker zijbalk paneel (subtiele translucente glaslaag)
         let sb_bg = if dark {
-            rgba(0.04, 0.07, 0.13, 0.36)
+            rgba(1.0, 1.0, 1.0, 0.045)
         } else {
-            rgba(0.94, 0.97, 1.0, 0.44)
+            rgba(1.0, 1.0, 1.0, 0.56)
         };
         if let Ok(sb) = ctx.CreateSolidColorBrush(&sb_bg, None) {
             ctx.FillRectangle(&rect_f(0.0, 0.0, SIDEBAR_W, WIN_H_DIP), &sb);
@@ -350,36 +338,26 @@ impl SettingsState {
             ctx.DrawLine(pt(SIDEBAR_W, HEADER_H), pt(WIN_W_DIP, HEADER_H), &div, 1.0, None);
         }
 
-        // Zijbalk titel + Tahoe stoplichtstippen
-        let dots = [
-            (22.0f32, rgba(0.98, 0.38, 0.35, 0.95)),
-            (38.0f32, rgba(0.98, 0.74, 0.20, 0.95)),
-            (54.0f32, rgba(0.20, 0.80, 0.42, 0.95)),
-        ];
-        for (dx, col) in dots {
-            if let Ok(db) = ctx.CreateSolidColorBrush(&col, None) {
-                ctx.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: pt(dx, 22.0),
-                        radiusX: 5.5,
-                        radiusY: 5.5,
-                    },
-                    &db,
-                );
-            }
-        }
+        // Zijbalk header: glanzende MacDock-gem badge + titel (zonder decoratieve stoplichtstippen)
+        draw_gradient_tile(
+            ctx,
+            rect_f(18.0, 22.0, 44.0, 48.0),
+            7.5,
+            rgba(0.22, 0.74, 0.97, 0.98),
+            rgba(0.51, 0.55, 0.97, 0.98),
+        );
         draw_text_line(
             ctx,
             &self.title_fmt,
             "MacDock",
-            rect_f(18.0, 44.0, SIDEBAR_W - 14.0, 68.0),
+            rect_f(54.0, 20.0, SIDEBAR_W - 14.0, 44.0),
             fg,
         );
         draw_text_line(
             ctx,
             &self.small_fmt,
             "Tahoe Liquid Glass • Rust",
-            rect_f(18.0, 68.0, SIDEBAR_W - 14.0, 86.0),
+            rect_f(18.0, 58.0, SIDEBAR_W - 14.0, 76.0),
             muted,
         );
 
@@ -1318,15 +1296,15 @@ unsafe extern "system" fn settings_wnd_proc(
       summary: 'Zwevend Liquid Glass MacDock Startmenu, App-kiezer (met Bladeren-dialoog) en zwevende Dock-tooltip pill',
       content: `use crate::dock_engine::StartMenuCategory;
 use crate::render::glass::{
-    draw_liquid_glass_panel, draw_text_line, make_text_format, rect_contains, rect_f, rgba,
-    D2dSurface,
+    draw_liquid_glass_panel, draw_tahoe_window_surface, draw_text_line, make_text_format,
+    rect_contains, rect_f, rgba, D2dSurface,
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
     browse_and_pin_app, current_settings, on_app_picker_closed, on_start_menu_closed,
     pin_app_path, toggle_start_favorite, WM_APP_SETTINGS_CHANGED,
 };
-use crate::win32::backdrop::apply_window_backdrop;
+use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
 use crate::win32::shell_launch::launch_target;
 use crate::win32::system_services::AppCandidate;
@@ -1516,11 +1494,8 @@ impl StartMenuState {
         );
         apply_window_backdrop(
             self.hwnd,
-            if self.settings.glass_material.eq_ignore_ascii_case("solid") {
-                "frosted"
-            } else {
-                &self.settings.glass_material
-            },
+            BackdropMode::CrystalAcrylic,
+            &self.settings.glass_material,
             self.settings.dark_mode,
             true,
             tint,
@@ -1565,7 +1540,7 @@ impl StartMenuState {
 
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-        draw_liquid_glass_panel(ctx, rect_f(0.0, 0.0, SM_W, SM_H), 18.0, &self.settings, 1.0);
+        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, SM_W, SM_H), 18.0, dark, true);
 
         draw_text_line(ctx, &self.title_fmt, "MacDock Startmenu", rect_f(20.0, 14.0, SM_W - 20.0, 38.0), fg);
 
@@ -1997,11 +1972,8 @@ impl AppPickerState {
         );
         apply_window_backdrop(
             self.hwnd,
-            if self.settings.glass_material.eq_ignore_ascii_case("solid") {
-                "frosted"
-            } else {
-                &self.settings.glass_material
-            },
+            BackdropMode::NativeRoundNoBlur,
+            &self.settings.glass_material,
             self.settings.dark_mode,
             true,
             tint,
@@ -2025,7 +1997,7 @@ impl AppPickerState {
 
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-        draw_liquid_glass_panel(ctx, rect_f(0.0, 0.0, AP_W, AP_H), 16.0, &self.settings, 1.0);
+        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, AP_W, AP_H), 16.0, dark, false);
 
         draw_text_line(ctx, &self.title_fmt, "App toevoegen aan Dock", rect_f(20.0, 12.0, AP_W - 60.0, 38.0), fg);
         if let Ok(cb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, if dark { 0.12 } else { 0.45 }), None) {
@@ -2334,7 +2306,14 @@ impl DockTooltipWindow {
                 make_text_format(&surface.dwrite, 12.0, 1, DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
             let tint = resolve_tint_rgb(&settings.dock_tint, &settings.custom_tint_hex, settings.dark_mode);
-            apply_window_backdrop(hwnd, &settings.glass_material, settings.dark_mode, true, tint);
+            apply_window_backdrop(
+                hwnd,
+                BackdropMode::ClearTransparent,
+                &settings.glass_material,
+                settings.dark_mode,
+                false,
+                tint,
+            );
 
             Ok(Self {
                 hwnd,
@@ -2368,7 +2347,14 @@ impl DockTooltipWindow {
 
         unsafe {
             let tint = resolve_tint_rgb(&settings.dock_tint, &settings.custom_tint_hex, settings.dark_mode);
-            apply_window_backdrop(self.hwnd, &settings.glass_material, settings.dark_mode, true, tint);
+            apply_window_backdrop(
+                self.hwnd,
+                BackdropMode::ClearTransparent,
+                &settings.glass_material,
+                settings.dark_mode,
+                false,
+                tint,
+            );
             let _ = self.surface.resize(w_px as u32, h_px as u32, dpi);
             let _ = SetWindowPos(
                 self.hwnd,
@@ -2389,6 +2375,7 @@ impl DockTooltipWindow {
                 10.0,
                 settings,
                 0.96,
+                false,
             );
             let fg = if settings.dark_mode {
                 rgba(0.96, 0.98, 1.0, 0.96)

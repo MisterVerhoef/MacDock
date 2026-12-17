@@ -21,7 +21,7 @@ pub mod glass;
     {
       path: 'src/render/glass.rs',
       language: 'rust',
-      summary: 'Gedeelde Direct3D11/Direct2D/DirectComposition surface-helper en macOS Tahoe Liquid Glass rendering (specular gradients, glasranden, sliders, toggles, mini-Dock preview)',
+      summary: 'Gedeelde Direct3D11/Direct2D/DirectComposition surface-helper en volledige macOS Tahoe optische Liquid Glass engine (chromatisch Fresnel-prisma, slagschaduw, bovenbalk- en vensteroppervlak, sliders, toggles, live mini-Dock preview)',
       content: `use crate::settings::{resolve_indicator_rgb, resolve_tint_rgb, DockSettings};
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HMODULE, HWND};
@@ -31,10 +31,9 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget,
-    ID2D1SolidColorBrush,
-    D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::Direct3D::{
@@ -62,6 +61,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 pub const WM_MOUSELEAVE_CODE: u32 = 0x02A3;
 
+#[allow(dead_code)]
 pub struct D2dSurface {
     pub d3d_device: ID3D11Device,
     pub d2d_device: ID2D1Device,
@@ -275,14 +275,106 @@ pub unsafe fn draw_text_line(
     }
 }
 
-/// Tekent een authentiek macOS Tahoe Liquid Glass paneel over de live Windows 11 Acrylic blur.
-/// Combineert gekalibreerde translucente tint + verticale specular glans + optische glasrand + inner highlight.
+/// Zachte multi-laagse slagschaduw (vergelijkbaar met WPF DropShadowEffect BlurRadius=32..38)
+pub unsafe fn draw_soft_drop_shadow(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    radius: f32,
+    is_liquid: bool,
+    shadow_intensity: &str,
+) {
+    let intensity = shadow_intensity.to_ascii_lowercase();
+    if intensity == "none" {
+        return;
+    }
+    let is_deep = intensity == "deep";
+    let layers: usize = if is_deep { 8 } else { 5 };
+    let max_spread = if is_deep { 16.0f32 } else { 10.0f32 };
+    let y_shift = if is_deep { 6.0f32 } else { 3.5f32 };
+    let base_a = if is_deep { 0.085f32 } else { 0.062f32 };
+    let (sr, sg, sb) = if is_liquid {
+        (0.016, 0.063, 0.157) // #041028 diepe saffier-schaduw net als C#
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    for i in (1..=layers).rev() {
+        let frac = i as f32 / layers as f32;
+        let spread = max_spread * frac;
+        let dy = y_shift * frac;
+        let alpha = base_a * (1.0 - frac * 0.72);
+        let sh_rect = rect_f(
+            rect.left - spread,
+            rect.top - spread * 0.45 + dy,
+            rect.right + spread,
+            rect.bottom + spread * 0.85 + dy,
+        );
+        let rr = D2D1_ROUNDED_RECT {
+            rect: sh_rect,
+            radiusX: radius + spread * 0.65,
+            radiusY: radius + spread * 0.65,
+        };
+        if let Ok(b) = ctx.CreateSolidColorBrush(&rgba(sr, sg, sb, alpha), None) {
+            ctx.FillRoundedRectangle(&rr, &b);
+        }
+    }
+}
+
+/// Tekent een horizontale Fresnel specular lichtstraal (bovenrand van venster/Dock of onderrand van TopBar)
+pub unsafe fn draw_fresnel_light_beam(
+    ctx: &ID2D1DeviceContext,
+    x_left: f32,
+    x_right: f32,
+    y: f32,
+    thickness: f32,
+    dark: bool,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(1.0, 1.0, 1.0, 0.0),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.30,
+            color: rgba(1.0, 1.0, 1.0, if dark { 0.56 } else { 0.88 }),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.68,
+            color: rgba(0.49, 0.83, 0.99, if dark { 0.48 } else { 0.74 }),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: rgba(1.0, 1.0, 1.0, 0.0),
+        },
+    ];
+    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+        ctx,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(x_left, y),
+            endPoint: pt(x_right, y),
+        };
+        if let Ok(b) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+            ctx.DrawLine(pt(x_left, y), pt(x_right, y), &b, thickness, None);
+        }
+    }
+}
+
+/// Volledige 1-op-1 macOS Tahoe optische Liquid Glass renderer voor het Dock en live preview:
+/// - Zachte multi-laagse slagschaduw (#041028)
+/// - Diagonale prismatische glasvulling (Wit -> Tint -> Sky Cyan #7DD3FC -> Iridescent Orchid #E879F9)
+/// - Scherpe bovenste specular halve-maan reflectie + onderste cyan caustiek
+/// - 5-stops chromatische Fresnel-prismarand (1.5 DIP) + heldere binnenste glasrand (1.0 DIP)
 pub unsafe fn draw_liquid_glass_panel(
     ctx: &ID2D1DeviceContext,
     rect: D2D_RECT_F,
     radius: f32,
     settings: &DockSettings,
     opacity_scale: f32,
+    with_shadow: bool,
 ) {
     let mat = settings.glass_material.to_ascii_lowercase();
     let is_liquid = mat == "liquid-glass";
@@ -290,24 +382,11 @@ pub unsafe fn draw_liquid_glass_panel(
     let dark = settings.dark_mode;
     let (tr, tg, tb) =
         resolve_tint_rgb(&settings.dock_tint, &settings.custom_tint_hex, dark);
+    let op = opacity_scale.clamp(0.0, 1.0);
 
-    // Gekalibreerde alfa zodat Windows 11 Acrylic blur er rijk en levendig doorheen schijnt
-    let base_alpha = if is_solid {
-        (0.86 + settings.opacity as f32 * 0.12).clamp(0.84, 0.98)
-    } else if is_liquid {
-        if dark {
-            (0.16 + settings.opacity as f32 * 0.34).clamp(0.24, 0.56)
-        } else {
-            (0.26 + settings.opacity as f32 * 0.34).clamp(0.32, 0.66)
-        }
-    } else {
-        // Frosted
-        if dark {
-            (0.26 + settings.opacity as f32 * 0.42).clamp(0.36, 0.72)
-        } else {
-            (0.36 + settings.opacity as f32 * 0.40).clamp(0.44, 0.78)
-        }
-    } * opacity_scale.clamp(0.0, 1.0);
+    if with_shadow {
+        draw_soft_drop_shadow(ctx, rect, radius, is_liquid, &settings.shadow_intensity);
+    }
 
     let rr = D2D1_ROUNDED_RECT {
         rect,
@@ -315,49 +394,58 @@ pub unsafe fn draw_liquid_glass_panel(
         radiusY: radius,
     };
 
-    // 1. Basis translucente tintlaag
-    if let Ok(base_brush) = ctx.CreateSolidColorBrush(&rgba(tr, tg, tb, base_alpha), None) {
-        ctx.FillRoundedRectangle(&rr, &base_brush);
-    }
+    if is_liquid {
+        let eff_op = (settings.opacity as f32).clamp(0.40, 0.96);
+        let tint_alpha = (eff_op * 0.36).clamp(0.11, 0.38) * op;
 
-    // 2. Optische Liquid Glass verticale specular sheen (bovenglans + onderreflectie)
-    if !is_solid {
-        let top_gloss = if is_liquid {
-            if dark { 0.30 } else { 0.62 }
-        } else {
-            if dark { 0.14 } else { 0.36 }
-        } * opacity_scale;
-        let mid_gloss = if is_liquid {
-            if dark { 0.10 } else { 0.24 }
-        } else {
-            if dark { 0.04 } else { 0.10 }
-        } * opacity_scale;
-        let bottom_bounce = if is_liquid {
-            if dark { 0.12 } else { 0.26 }
-        } else {
-            if dark { 0.04 } else { 0.08 }
-        } * opacity_scale;
+        // 1. Subtiele diepe contrast-basis (zeer transparant zodat achtergrond scherp zichtbaar blijft)
+        let depth_a = if dark { 0.16 * op } else { 0.24 * op };
+        if let Ok(depth_b) = ctx.CreateSolidColorBrush(&rgba(tr, tg, tb, depth_a), None) {
+            ctx.FillRoundedRectangle(&rr, &depth_b);
+        }
 
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: rgba(1.0, 1.0, 1.0, top_gloss),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.28,
-                color: rgba(0.95, 0.98, 1.0, mid_gloss),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 0.54,
-                color: rgba(1.0, 1.0, 1.0, 0.0),
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: rgba(0.84, 0.93, 1.0, bottom_bounce),
-            },
-        ];
+        // 2. Diagonale optische Liquid Glass prismavulling (exact gelijk aan C# MacDockNative.cs)
+        let stops = if dark {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(1.0, 1.0, 1.0, (tint_alpha + 0.17).min(0.48)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.42,
+                    color: rgba(tr, tg, tb, tint_alpha),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.78,
+                    color: rgba(0.49, 0.83, 0.99, (tint_alpha + 0.08).min(0.43)), // #7DD3FC
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(0.91, 0.47, 0.98, (tint_alpha + 0.09).min(0.45)), // #E879F9
+                },
+            ]
+        } else {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(1.0, 1.0, 1.0, (tint_alpha + 0.36).min(0.72)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.42,
+                    color: rgba(tr, tg, tb, (tint_alpha + 0.12).min(0.52)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.78,
+                    color: rgba(0.73, 0.90, 0.99, (tint_alpha + 0.16).min(0.58)),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(0.94, 0.67, 0.99, (tint_alpha + 0.12).min(0.52)),
+                },
+            ]
+        };
 
-        if let Ok(stop_col) = ID2D1RenderTarget::CreateGradientStopCollection(
+        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
             ctx,
             &stops,
             D2D1_GAMMA_2_2,
@@ -365,45 +453,88 @@ pub unsafe fn draw_liquid_glass_panel(
         ) {
             let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
                 startPoint: pt(rect.left, rect.top),
-                endPoint: pt(rect.left, rect.bottom),
+                endPoint: pt(rect.right, rect.bottom),
             };
-            if let Ok(grad_brush) = ctx.CreateLinearGradientBrush(&props, None, &stop_col) {
-                ctx.FillRoundedRectangle(&rr, &grad_brush);
+            if let Ok(gb) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                ctx.FillRoundedRectangle(&rr, &gb);
             }
         }
-    }
 
-    // 3. Subtiele inner specular glansrand voor Tahoe Liquid Glass diepte
-    if is_liquid {
+        // 3. Scherpe bovenste specular halve-maan lens-glans + onderste cyan caustiek
+        let sheen_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(1.0, 1.0, 1.0, (if dark { 0.36 } else { 0.56 }) * op),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.18,
+                color: rgba(1.0, 1.0, 1.0, 0.06 * op),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.56,
+                color: rgba(1.0, 1.0, 1.0, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(0.40, 0.91, 0.98, 0.15 * op), // #67E8F9 bottom caustic
+            },
+        ];
+        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &sheen_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let cx = (rect.left + rect.right) * 0.5;
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(cx, rect.top),
+                endPoint: pt(cx, rect.bottom),
+            };
+            if let Ok(sb) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                ctx.FillRoundedRectangle(&rr, &sb);
+            }
+        }
+
+        // 4. Binnenste heldere optische glasrand (1.0 DIP)
         let inner_rr = D2D1_ROUNDED_RECT {
             rect: rect_f(
-                rect.left + 1.25,
-                rect.top + 1.25,
-                (rect.right - 1.25).max(rect.left + 1.25),
-                (rect.bottom - 1.25).max(rect.top + 1.25),
+                rect.left + 1.3,
+                rect.top + 1.3,
+                (rect.right - 1.3).max(rect.left + 1.3),
+                (rect.bottom - 1.3).max(rect.top + 1.3),
             ),
-            radiusX: (radius - 1.25).max(0.0),
-            radiusY: (radius - 1.25).max(0.0),
+            radiusX: (radius - 1.3).max(0.0),
+            radiusY: (radius - 1.3).max(0.0),
         };
-        let inner_alpha = if dark { 0.22 } else { 0.45 } * opacity_scale;
-        if let Ok(inner_brush) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, inner_alpha), None)
-        {
-            ctx.DrawRoundedRectangle(&inner_rr, &inner_brush, 1.0, None);
+        if let Ok(ib) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.45 * op), None) {
+            ctx.DrawRoundedRectangle(&inner_rr, &ib, 1.0, None);
         }
-    }
 
-    // 4. Buitenrand op basis van border_style
-    let border_style = settings.border_style.to_ascii_lowercase();
-    if border_style != "none" {
-        let (br, bg, bb, ba, stroke_w) = match border_style.as_str() {
-            "crisp" => {
-                if dark {
-                    (1.0, 1.0, 1.0, 0.44 * opacity_scale, 1.25)
-                } else {
-                    (1.0, 1.0, 1.0, 0.80 * opacity_scale, 1.35)
-                }
-            }
-            "accent" => {
+        // 5. Horizontale Fresnel lichtstraal langs de bovenlip
+        let inset_x = (radius * 0.72).min((rect.right - rect.left) * 0.25);
+        draw_fresnel_light_beam(
+            ctx,
+            rect.left + inset_x,
+            rect.right - inset_x,
+            rect.top + 1.1,
+            1.25,
+            dark,
+        );
+
+        // 6. 5-stops chromatische Fresnel-prismarand (1.5 DIP)
+        let bstyle = settings.border_style.to_ascii_lowercase();
+        if bstyle != "none" {
+            let outer_rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    rect.left + 0.75,
+                    rect.top + 0.75,
+                    (rect.right - 0.75).max(rect.left + 0.75),
+                    (rect.bottom - 0.75).max(rect.top + 0.75),
+                ),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            if bstyle == "accent" {
                 let (ar, ag, ab) = resolve_indicator_rgb(
                     if settings.indicator_color.eq_ignore_ascii_case("auto") {
                         "sky"
@@ -412,51 +543,371 @@ pub unsafe fn draw_liquid_glass_panel(
                     },
                     dark,
                 );
-                (ar, ag, ab, 0.72 * opacity_scale, 1.45)
-            }
-            _ => {
-                // subtle
-                if dark {
-                    (1.0, 1.0, 1.0, 0.24 * opacity_scale, 1.0)
-                } else {
-                    (0.15, 0.22, 0.34, 0.20 * opacity_scale, 1.0)
+                if let Ok(ab_brush) = ctx.CreateSolidColorBrush(&rgba(ar, ag, ab, 0.85 * op), None) {
+                    ctx.DrawRoundedRectangle(&outer_rr, &ab_brush, 1.5, None);
+                }
+            } else {
+                let prism_stops = [
+                    D2D1_GRADIENT_STOP {
+                        position: 0.0,
+                        color: rgba(1.0, 1.0, 1.0, 0.92 * op),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.35,
+                        color: rgba(0.73, 0.90, 0.99, 0.78 * op), // #BAE6FD
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.62,
+                        color: rgba(1.0, 1.0, 1.0, 0.58 * op),
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 0.85,
+                        color: rgba(0.91, 0.47, 0.98, 0.74 * op), // #E879F9
+                    },
+                    D2D1_GRADIENT_STOP {
+                        position: 1.0,
+                        color: rgba(0.40, 0.91, 0.98, 0.88 * op), // #67E8F9
+                    },
+                ];
+                if let Ok(psc) = ID2D1RenderTarget::CreateGradientStopCollection(
+                    ctx,
+                    &prism_stops,
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                ) {
+                    let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                        startPoint: pt(rect.left, rect.top),
+                        endPoint: pt(rect.right, rect.bottom),
+                    };
+                    if let Ok(pb) = ctx.CreateLinearGradientBrush(&props, None, &psc) {
+                        ctx.DrawRoundedRectangle(&outer_rr, &pb, 1.5, None);
+                    }
                 }
             }
-        };
+        }
+        return;
+    }
 
-        let outer_rr = D2D1_ROUNDED_RECT {
-            rect: rect_f(
-                rect.left + 0.5,
-                rect.top + 0.5,
-                (rect.right - 0.5).max(rect.left + 0.5),
-                (rect.bottom - 0.5).max(rect.top + 0.5),
-            ),
-            radiusX: radius,
-            radiusY: radius,
-        };
-        if let Ok(border_brush) = ctx.CreateSolidColorBrush(&rgba(br, bg, bb, ba), None) {
-            ctx.DrawRoundedRectangle(&outer_rr, &border_brush, stroke_w, None);
+    // Frosted of Solid materiaal
+    let base_alpha = if is_solid {
+        (settings.opacity as f32).clamp(0.86, 0.98) * op
+    } else {
+        (settings.opacity as f32).clamp(0.45, 0.92) * op
+    };
+
+    if let Ok(base_b) = ctx.CreateSolidColorBrush(&rgba(tr, tg, tb, base_alpha), None) {
+        ctx.FillRoundedRectangle(&rr, &base_b);
+    }
+
+    if !is_solid {
+        // Zachte frosted glans
+        let frost_stops = [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(1.0, 1.0, 1.0, if dark { 0.14 } else { 0.34 } * op),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 0.45,
+                color: rgba(1.0, 1.0, 1.0, 0.0),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(0.80, 0.90, 1.0, 0.05 * op),
+            },
+        ];
+        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &frost_stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(rect.left, rect.top),
+                endPoint: pt(rect.left, rect.bottom),
+            };
+            if let Ok(fb) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                ctx.FillRoundedRectangle(&rr, &fb);
+            }
         }
     }
 
-    // 5. Schaduwrand voor diepte
-    let shadow_alpha = match settings.shadow_intensity.to_ascii_lowercase().as_str() {
-        "deep" => 0.38 * opacity_scale,
-        "soft" => 0.20 * opacity_scale,
-        _ => 0.0,
-    };
-    if shadow_alpha > 0.01 {
-        if let Ok(sh_brush) = ctx.CreateSolidColorBrush(&rgba(0.0, 0.0, 0.0, shadow_alpha), None) {
-            let bottom_y = rect.bottom - 0.5;
-            let inset_x = radius.min((rect.right - rect.left) * 0.25);
-            ctx.DrawLine(
-                pt(rect.left + inset_x, bottom_y),
-                pt(rect.right - inset_x, bottom_y),
-                &sh_brush,
-                1.2,
-                None,
-            );
+    let border_style = settings.border_style.to_ascii_lowercase();
+    if border_style != "none" {
+        let (br, bg, bb, ba, sw) = match border_style.as_str() {
+            "accent" => (0.22, 0.74, 0.97, 0.76 * op, 1.3),
+            "crisp" => {
+                if dark {
+                    (1.0, 1.0, 1.0, 0.45 * op, 1.2)
+                } else {
+                    (0.06, 0.09, 0.16, 0.36 * op, 1.2)
+                }
+            }
+            _ => {
+                if dark {
+                    (1.0, 1.0, 1.0, 0.22 * op, 1.0)
+                } else {
+                    (0.06, 0.09, 0.16, 0.18 * op, 1.0)
+                }
+            }
+        };
+        if let Ok(bb_brush) = ctx.CreateSolidColorBrush(&rgba(br, bg, bb, ba), None) {
+            ctx.DrawRoundedRectangle(&rr, &bb_brush, sw, None);
         }
+    }
+}
+
+/// Exact macOS Tahoe vensteroppervlak (Instellingen, App-kiezer, Startmenu) — diep saffierglas zonder grijze DWM-waas
+pub unsafe fn draw_tahoe_window_surface(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    radius: f32,
+    dark: bool,
+    translucent_popover: bool,
+) {
+    let alpha_top = if translucent_popover {
+        if dark { 0.78 } else { 0.82 }
+    } else if dark {
+        0.95
+    } else {
+        0.96
+    };
+    let alpha_bot = if translucent_popover {
+        if dark { 0.84 } else { 0.86 }
+    } else if dark {
+        0.97
+    } else {
+        0.97
+    };
+
+    let stops = if dark {
+        [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(14.0 / 255.0, 21.0 / 255.0, 36.0 / 255.0, alpha_top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(10.0 / 255.0, 15.0 / 255.0, 28.0 / 255.0, alpha_bot),
+            },
+        ]
+    } else {
+        [
+            D2D1_GRADIENT_STOP {
+                position: 0.0,
+                color: rgba(244.0 / 255.0, 247.0 / 255.0, 252.0 / 255.0, alpha_top),
+            },
+            D2D1_GRADIENT_STOP {
+                position: 1.0,
+                color: rgba(236.0 / 255.0, 241.0 / 255.0, 248.0 / 255.0, alpha_bot),
+            },
+        ]
+    };
+
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+        ctx,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(rect.left, rect.top),
+            endPoint: pt(rect.left + (rect.right - rect.left) * 0.2, rect.bottom),
+        };
+        if let Ok(bg) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+            ctx.FillRoundedRectangle(&rr, &bg);
+        }
+    }
+
+    // Subtiele bovenste glasglans + Fresnel lichtstraal
+    draw_fresnel_light_beam(
+        ctx,
+        rect.left + radius,
+        rect.right - radius,
+        rect.top + 1.0,
+        1.4,
+        dark,
+    );
+
+    let rim_col = if dark {
+        rgba(1.0, 1.0, 1.0, 0.26)
+    } else {
+        rgba(1.0, 1.0, 1.0, 0.80)
+    };
+    if let Ok(rb) = ctx.CreateSolidColorBrush(&rim_col, None) {
+        ctx.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    rect.left + 0.5,
+                    rect.top + 0.5,
+                    rect.right - 0.5,
+                    rect.bottom - 0.5,
+                ),
+                radiusX: radius,
+                radiusY: radius,
+            },
+            &rb,
+            1.0,
+            None,
+        );
+    }
+}
+
+/// Exact macOS Tahoe Liquid Glass bovenbalk over kristalheldere lage-alfa Acrylic blur
+pub unsafe fn draw_topbar_liquid_glass(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    settings: &DockSettings,
+) {
+    let dark = settings.dark_mode;
+    let is_liquid = settings.glass_material.eq_ignore_ascii_case("liquid-glass");
+    let is_solid = settings.glass_material.eq_ignore_ascii_case("solid");
+
+    if is_liquid {
+        let stops = if dark {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(14.0 / 255.0, 22.0 / 255.0, 38.0 / 255.0, 0.68),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: rgba(20.0 / 255.0, 34.0 / 255.0, 58.0 / 255.0, 0.58),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(16.0 / 255.0, 26.0 / 255.0, 46.0 / 255.0, 0.68),
+                },
+            ]
+        } else {
+            [
+                D2D1_GRADIENT_STOP {
+                    position: 0.0,
+                    color: rgba(244.0 / 255.0, 248.0 / 255.0, 1.0, 0.72),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 0.5,
+                    color: rgba(234.0 / 255.0, 244.0 / 255.0, 1.0, 0.64),
+                },
+                D2D1_GRADIENT_STOP {
+                    position: 1.0,
+                    color: rgba(242.0 / 255.0, 247.0 / 255.0, 1.0, 0.72),
+                },
+            ]
+        };
+        if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+            ctx,
+            &stops,
+            D2D1_GAMMA_2_2,
+            D2D1_EXTEND_MODE_CLAMP,
+        ) {
+            let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: pt(rect.left, rect.top),
+                endPoint: pt(rect.right, rect.top),
+            };
+            if let Ok(bg) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+                ctx.FillRectangle(&rect, &bg);
+            }
+        }
+        // Onderste rand + lichtgevende Fresnel specular lijn
+        let rim = if dark {
+            rgba(1.0, 1.0, 1.0, 0.22)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.48)
+        };
+        if let Ok(rb) = ctx.CreateSolidColorBrush(&rim, None) {
+            ctx.DrawLine(pt(rect.left, rect.bottom - 0.5), pt(rect.right, rect.bottom - 0.5), &rb, 1.0, None);
+        }
+        draw_fresnel_light_beam(ctx, rect.left, rect.right, rect.bottom - 1.2, 1.2, dark);
+    } else {
+        let a = if is_solid { 0.94 } else { 0.78 };
+        let bg = if dark {
+            rgba(15.0 / 255.0, 21.0 / 255.0, 34.0 / 255.0, a)
+        } else {
+            rgba(244.0 / 255.0, 247.0 / 255.0, 252.0 / 255.0, a)
+        };
+        if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
+            ctx.FillRectangle(&rect, &b);
+        }
+        let rim = if dark {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.14)
+        };
+        if let Ok(rb) = ctx.CreateSolidColorBrush(&rim, None) {
+            ctx.DrawLine(pt(rect.left, rect.bottom - 0.5), pt(rect.right, rect.bottom - 0.5), &rb, 1.0, None);
+        }
+    }
+}
+
+/// Tekent een glanzende 45-graden Tahoe glas-tegel voor systeempictogrammen en gem-badges
+pub unsafe fn draw_gradient_tile(
+    ctx: &ID2D1DeviceContext,
+    rect: D2D_RECT_F,
+    radius: f32,
+    top_left: D2D1_COLOR_F,
+    bottom_right: D2D1_COLOR_F,
+) {
+    let stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: top_left,
+        },
+        D2D1_GRADIENT_STOP {
+            position: 1.0,
+            color: bottom_right,
+        },
+    ];
+    let rr = D2D1_ROUNDED_RECT {
+        rect,
+        radiusX: radius,
+        radiusY: radius,
+    };
+    if let Ok(sc) = ID2D1RenderTarget::CreateGradientStopCollection(
+        ctx,
+        &stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(rect.left, rect.top),
+            endPoint: pt(rect.right, rect.bottom),
+        };
+        if let Ok(b) = ctx.CreateLinearGradientBrush(&props, None, &sc) {
+            ctx.FillRoundedRectangle(&rr, &b);
+        }
+    }
+    // Bovenste glasglans + subtiele rand
+    let gloss_stops = [
+        D2D1_GRADIENT_STOP {
+            position: 0.0,
+            color: rgba(1.0, 1.0, 1.0, 0.30),
+        },
+        D2D1_GRADIENT_STOP {
+            position: 0.45,
+            color: rgba(1.0, 1.0, 1.0, 0.0),
+        },
+    ];
+    if let Ok(gsc) = ID2D1RenderTarget::CreateGradientStopCollection(
+        ctx,
+        &gloss_stops,
+        D2D1_GAMMA_2_2,
+        D2D1_EXTEND_MODE_CLAMP,
+    ) {
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(rect.left, rect.top),
+            endPoint: pt(rect.left, rect.bottom),
+        };
+        if let Ok(gb) = ctx.CreateLinearGradientBrush(&props, None, &gsc) {
+            ctx.FillRoundedRectangle(&rr, &gb);
+        }
+    }
+    if let Ok(rim) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.34), None) {
+        ctx.DrawRoundedRectangle(&rr, &rim, 0.9, None);
     }
 }
 
@@ -469,11 +920,11 @@ pub unsafe fn draw_toggle_switch(
     let h = (rect.bottom - rect.top).max(16.0);
     let r = h * 0.5;
     let track_color = if checked {
-        rgba(0.22, 0.68, 0.98, 0.95)
+        rgba(0.22, 0.74, 0.97, 0.96)
     } else if dark {
-        rgba(1.0, 1.0, 1.0, 0.18)
+        rgba(1.0, 1.0, 1.0, 0.16)
     } else {
-        rgba(0.10, 0.16, 0.26, 0.22)
+        rgba(0.10, 0.16, 0.26, 0.20)
     };
     let rr = D2D1_ROUNDED_RECT {
         rect,
@@ -516,9 +967,9 @@ pub unsafe fn draw_slider_bar(
         cy + track_h * 0.5,
     );
     let bg_col = if dark {
-        rgba(1.0, 1.0, 1.0, 0.18)
+        rgba(1.0, 1.0, 1.0, 0.16)
     } else {
-        rgba(0.12, 0.18, 0.28, 0.20)
+        rgba(0.12, 0.18, 0.28, 0.18)
     };
     if let Ok(b) = ctx.CreateSolidColorBrush(&bg_col, None) {
         ctx.FillRoundedRectangle(
@@ -538,7 +989,7 @@ pub unsafe fn draw_slider_bar(
         knob_x.max(track_rect.left + 4.0),
         cy + track_h * 0.5,
     );
-    if let Ok(fb) = ctx.CreateSolidColorBrush(&rgba(0.22, 0.72, 0.99, 0.96), None) {
+    if let Ok(fb) = ctx.CreateSolidColorBrush(&rgba(0.22, 0.74, 0.98, 0.96), None) {
         ctx.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
                 rect: fill_rect,
@@ -557,7 +1008,7 @@ pub unsafe fn draw_slider_bar(
     if let Ok(kb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.98), None) {
         ctx.FillEllipse(&knob, &kb);
     }
-    if let Ok(ring) = ctx.CreateSolidColorBrush(&rgba(0.10, 0.45, 0.78, 0.55), None) {
+    if let Ok(ring) = ctx.CreateSolidColorBrush(&rgba(0.12, 0.56, 0.88, 0.65), None) {
         ctx.DrawEllipse(&knob, &ring, 1.2, None);
     }
 }
@@ -567,35 +1018,34 @@ pub unsafe fn draw_mini_dock_preview(
     stage_rect: D2D_RECT_F,
     settings: &DockSettings,
 ) {
-    // Achtergrond wallpaper-gradiënt voor live contrast
     let stops = if settings.dark_mode {
         [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: rgba(0.11, 0.18, 0.34, 0.90),
+                color: rgba(0.08, 0.14, 0.28, 0.96),
             },
             D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: rgba(0.28, 0.18, 0.38, 0.88),
+                position: 0.52,
+                color: rgba(0.22, 0.15, 0.36, 0.95),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: rgba(0.08, 0.24, 0.32, 0.90),
+                color: rgba(0.06, 0.22, 0.34, 0.96),
             },
         ]
     } else {
         [
             D2D1_GRADIENT_STOP {
                 position: 0.0,
-                color: rgba(0.55, 0.78, 0.98, 0.92),
+                color: rgba(0.48, 0.76, 0.98, 0.96),
             },
             D2D1_GRADIENT_STOP {
-                position: 0.55,
-                color: rgba(0.84, 0.74, 0.95, 0.92),
+                position: 0.52,
+                color: rgba(0.84, 0.70, 0.96, 0.96),
             },
             D2D1_GRADIENT_STOP {
                 position: 1.0,
-                color: rgba(0.62, 0.88, 0.84, 0.92),
+                color: rgba(0.56, 0.88, 0.84, 0.96),
             },
         ]
     };
@@ -618,8 +1068,10 @@ pub unsafe fn draw_mini_dock_preview(
             ctx.FillRoundedRectangle(&stage_rr, &bg);
         }
     }
+    if let Ok(srim) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.16), None) {
+        ctx.DrawRoundedRectangle(&stage_rr, &srim, 1.0, None);
+    }
 
-    // Mini Liquid Glass Dock in het midden onderaan
     let tile_count = 6;
     let tile_sz = (settings.icon_size as f32 * 0.50).clamp(20.0, 34.0);
     let gap = (settings.icon_spacing as f32 * 0.65).clamp(3.0, 11.0);
@@ -628,31 +1080,31 @@ pub unsafe fn draw_mini_dock_preview(
     let dock_h = tile_sz + pad * 2.0 + 4.0;
     let cx = (stage_rect.left + stage_rect.right) * 0.5;
     let dock_left = cx - dock_w * 0.5;
-    let dock_bottom = stage_rect.bottom - (settings.edge_offset as f32 * 0.35).clamp(5.0, 14.0);
+    let dock_bottom = stage_rect.bottom - (settings.edge_offset as f32 * 0.35).clamp(6.0, 16.0);
     let dock_rect = rect_f(dock_left, dock_bottom - dock_h, dock_left + dock_w, dock_bottom);
     let dock_r = (settings.corner_radius as f32 * 0.65).clamp(0.0, dock_h * 0.5);
 
-    draw_liquid_glass_panel(ctx, dock_rect, dock_r, settings, 1.0);
+    draw_liquid_glass_panel(ctx, dock_rect, dock_r, settings, 1.0, true);
 
-    let tile_colors: [(f32, f32, f32); 6] = [
-        (0.18, 0.56, 0.96),
-        (0.95, 0.68, 0.22),
-        (0.14, 0.74, 0.56),
-        (0.56, 0.38, 0.92),
-        (0.92, 0.36, 0.42),
-        (0.28, 0.72, 0.94),
+    let tile_grads: [(D2D1_COLOR_F, D2D1_COLOR_F); 6] = [
+        (rgba(0.22, 0.74, 0.97, 0.98), rgba(0.14, 0.42, 0.92, 0.98)),
+        (rgba(0.98, 0.75, 0.16, 0.98), rgba(0.92, 0.42, 0.12, 0.98)),
+        (rgba(0.20, 0.83, 0.60, 0.98), rgba(0.06, 0.58, 0.46, 0.98)),
+        (rgba(0.66, 0.55, 0.98, 0.98), rgba(0.42, 0.24, 0.86, 0.98)),
+        (rgba(0.98, 0.44, 0.52, 0.98), rgba(0.84, 0.18, 0.36, 0.98)),
+        (rgba(0.38, 0.65, 0.98, 0.98), rgba(0.22, 0.32, 0.82, 0.98)),
     ];
     let (ir, ig, ib) = resolve_indicator_rgb(&settings.indicator_color, settings.dark_mode);
     let ind_brush: Option<ID2D1SolidColorBrush> =
-        ctx.CreateSolidColorBrush(&rgba(ir, ig, ib, 0.95), None).ok();
+        ctx.CreateSolidColorBrush(&rgba(ir, ig, ib, 0.96), None).ok();
 
-    for (i, (r, g, b)) in tile_colors.iter().enumerate() {
+    for (i, (c_top, c_bot)) in tile_grads.iter().enumerate() {
         let tx = dock_left + pad + i as f32 * (tile_sz + gap);
         let ty = dock_rect.top + pad;
         let t_rect = rect_f(tx, ty, tx + tile_sz, ty + tile_sz);
         if settings.show_icon_backgrounds {
             if let Ok(bg_b) = ctx.CreateSolidColorBrush(
-                &rgba(1.0, 1.0, 1.0, if settings.dark_mode { 0.15 } else { 0.38 }),
+                &rgba(1.0, 1.0, 1.0, if settings.dark_mode { 0.16 } else { 0.42 }),
                 None,
             ) {
                 ctx.FillRoundedRectangle(
@@ -665,17 +1117,9 @@ pub unsafe fn draw_mini_dock_preview(
                 );
             }
         }
-        let inner = rect_f(tx + 3.0, ty + 3.0, tx + tile_sz - 3.0, ty + tile_sz - 3.0);
-        if let Ok(tb) = ctx.CreateSolidColorBrush(&rgba(*r, *g, *b, 0.95), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: tile_sz * 0.22,
-                    radiusY: tile_sz * 0.22,
-                },
-                &tb,
-            );
-        }
+        let inner = rect_f(tx + 2.5, ty + 2.5, tx + tile_sz - 2.5, ty + tile_sz - 2.5);
+        draw_gradient_tile(ctx, inner, tile_sz * 0.22, *c_top, *c_bot);
+
         if settings.show_running_indicators && (i == 1 || i == 3) {
             if let Some(ref ib_brush) = ind_brush {
                 let icx = tx + tile_sz * 0.5;
@@ -708,11 +1152,11 @@ pub unsafe fn draw_mini_dock_preview(
     {
       path: 'src/render/d2d_dock.rs',
       language: 'rust',
-      summary: 'Direct2D + Windows 11 Acrylic Liquid Glass Dock met Start/Zoeken, vastgezette apps, openstaande apps, Prullenbak, +, Instellingen-knop, Auto-Hide, tooltips en drag-and-drop',
+      summary: 'Direct2D + DirectComposition macOS Tahoe Liquid Glass Dock (subpixel antialiased hoeken, zachte slagschaduw, chromatisch Fresnel-prisma, echte omhoog-poppende hover-magnificatie, drag-and-drop, Startmenu, App-kiezer & Instellingen)',
       content: `use crate::dock_engine::{calculate_magnification_scale, compute_dock_position_px, cubic_ease_out};
 use crate::render::glass::{
-    draw_liquid_glass_panel, draw_text_line, make_text_format, pt, rect_contains, rect_f, rgba,
-    D2dSurface, WM_MOUSELEAVE_CODE,
+    draw_gradient_tile, draw_liquid_glass_panel, draw_text_line, make_text_format, pt,
+    rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
 };
 use crate::settings::{resolve_indicator_rgb, resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
@@ -720,7 +1164,7 @@ use crate::state::{
     open_app_picker_window, open_settings_window, pin_app_path, show_dock_tooltip,
     toggle_start_menu_window, update_settings, WM_APP_SETTINGS_CHANGED,
 };
-use crate::win32::backdrop::apply_window_backdrop;
+use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
 use crate::win32::shell_launch::{
     extract_icon_bitmap, launch_target, open_windows_search, open_windows_start,
@@ -734,13 +1178,13 @@ use crate::win32::taskbar::restore_all_taskbars_safe;
 use std::collections::HashMap;
 use std::path::Path;
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap1, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER};
-use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn, ValidateRect, HRGN};
+use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
@@ -749,19 +1193,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, LoadCursorW, RegisterClassExW,
-    SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW,
-    MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassExW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR, MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_DESTROY, WM_DROPFILES, WM_HOTKEY,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const HOTKEY_RESTORE_TASKBAR: i32 = 1001;
 const HOTKEY_QUIT_MACDOCK: i32 = 1002;
 const TIMER_TICK: usize = 1;
 const TIMER_REFRESH_STATE: usize = 2;
+
+// Transparante schaduw- en magnificatiemarges rondom de glazen Dock-pil (geen hoekclipping!)
+const SHADOW_PAD_X: f32 = 24.0;
+const SHADOW_PAD_TOP: f32 = 28.0;
+const SHADOW_PAD_BOTTOM: f32 = 22.0;
 
 const CMD_OPEN_SETTINGS: usize = 1;
 const CMD_ADD_APP_PICKER: usize = 2;
@@ -826,11 +1275,11 @@ struct DockWindowState {
     drag_pinned_index: Option<usize>,
     drag_start_pos: (f32, f32),
     dragging_reorder: bool,
-    base_x_px: i32,
-    base_y_px: i32,
+    pill_rect_dip: D2D_RECT_F,
+    win_x_px: i32,
+    win_y_px: i32,
     width_px: i32,
     height_px: i32,
-    last_region_key: (i32, i32, i32),
     frame_counter: u32,
 }
 
@@ -857,8 +1306,8 @@ impl D2dDockWindow {
             let _ = RegisterClassExW(&wc);
 
             let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
-            let init_w = (540.0 * dpi_scale).round() as i32;
-            let init_h = (82.0 * dpi_scale).round() as i32;
+            let init_w = (600.0 * dpi_scale).round() as i32;
+            let init_h = (130.0 * dpi_scale).round() as i32;
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -900,11 +1349,11 @@ impl D2dDockWindow {
                 drag_pinned_index: None,
                 drag_start_pos: (0.0, 0.0),
                 dragging_reorder: false,
-                base_x_px: 0,
-                base_y_px: 0,
+                pill_rect_dip: rect_f(SHADOW_PAD_X, SHADOW_PAD_TOP, 540.0, 90.0),
+                win_x_px: 0,
+                win_y_px: 0,
                 width_px: init_w,
                 height_px: init_h,
-                last_region_key: (0, 0, 0),
                 frame_counter: 0,
             });
 
@@ -972,39 +1421,15 @@ impl DockWindowState {
             &self.settings.custom_tint_hex,
             self.settings.dark_mode,
         );
+        // Zuiver transparante premultiplied DirectComposition: geen grijze DWM-waas, geen hoekclipping, volledige slagschaduw!
         apply_window_backdrop(
             self.hwnd,
+            BackdropMode::ClearTransparent,
             &self.settings.glass_material,
             self.settings.dark_mode,
-            self.settings.corner_radius > 2.0,
+            false,
             tint,
         );
-    }
-
-    unsafe fn update_rounded_region(&mut self) {
-        let radius_px = (self.settings.corner_radius * self.dpi_scale())
-            .round()
-            .clamp(0.0, (self.width_px.min(self.height_px) as f64) * 0.5) as i32;
-        let key = (self.width_px, self.height_px, radius_px);
-        if key == self.last_region_key {
-            return;
-        }
-        self.last_region_key = key;
-        if radius_px > 2 {
-            let rgn = CreateRoundRectRgn(
-                0,
-                0,
-                self.width_px + 1,
-                self.height_px + 1,
-                radius_px * 2,
-                radius_px * 2,
-            );
-            if !rgn.is_invalid() {
-                let _ = SetWindowRgn(self.hwnd, rgn, true);
-            }
-        } else {
-            let _ = SetWindowRgn(self.hwnd, HRGN::default(), true);
-        }
     }
 
     fn refresh_monitor_bounds(&mut self) {
@@ -1140,7 +1565,6 @@ impl DockWindowState {
             }
         }
 
-        // Utility-sectie: scheider + Prullenbak + (+) App toevoegen + Instellingen
         slots.push(DockSlot {
             kind: SlotKind::Divider,
             label: String::new(),
@@ -1179,19 +1603,14 @@ impl DockWindowState {
             scale: 1.0,
         });
 
-        // Geometrie in DIPs berekenen
+        // Geometrie van de glazen pil + transparante slagschaduw- en magnificatiemarges
         let icon_sz = self.settings.icon_size as f32;
         let gap = self.settings.icon_spacing as f32;
         let pad = self.settings.dock_padding as f32;
         let divider_span = 12.0f32;
-        let indicator_band = 7.0f32;
-        let mag_headroom = if self.settings.magnification {
-            (icon_sz * (self.settings.magnification_boost as f32 * 0.35)).min(14.0)
-        } else {
-            0.0
-        };
+        let indicator_band = 6.0f32;
 
-        let mut total_main = pad * 2.0;
+        let mut total_main = pad * 2.0 + 4.0;
         for (idx, s) in slots.iter().enumerate() {
             total_main += match s.kind {
                 SlotKind::Divider => divider_span,
@@ -1201,37 +1620,52 @@ impl DockWindowState {
                 total_main += gap;
             }
         }
-        let cross_dip = icon_sz + pad * 2.0 + indicator_band + mag_headroom;
+        let cross_dip = icon_sz + pad * 2.0 + indicator_band;
         let dpi_scale = self.dpi_scale();
 
-        let (dock_w_dip, dock_h_dip) = if self.is_vertical() {
-            let max_h = (self.monitor.work_area.height as f64 / dpi_scale - 36.0).max(220.0) as f32;
+        let (pill_w_dip, pill_h_dip) = if self.is_vertical() {
+            let max_h = (self.monitor.work_area.height as f64 / dpi_scale - 44.0).max(220.0) as f32;
             (cross_dip, total_main.min(max_h))
         } else {
-            let max_w = (self.monitor.work_area.width as f64 / dpi_scale - 36.0).max(300.0) as f32;
+            let max_w = (self.monitor.work_area.width as f64 / dpi_scale - 44.0).max(300.0) as f32;
             (total_main.min(max_w), cross_dip)
         };
 
-        // Plaats elk slot netjes gecentreerd
-        let mut cursor = pad;
+        self.pill_rect_dip = rect_f(
+            SHADOW_PAD_X,
+            SHADOW_PAD_TOP,
+            SHADOW_PAD_X + pill_w_dip,
+            SHADOW_PAD_TOP + pill_h_dip,
+        );
+
+        let mut cursor = pad + 2.0;
         for s in &mut slots {
             let span = match s.kind {
                 SlotKind::Divider => divider_span,
                 _ => icon_sz,
             };
             if self.is_vertical() {
-                let x = pad + (dock_w_dip - pad * 2.0 - icon_sz) * 0.5;
-                s.rect = rect_f(x, cursor, x + icon_sz, cursor + span);
+                let x = self.pill_rect_dip.left + pad + (pill_w_dip - pad * 2.0 - icon_sz) * 0.5;
+                let y = self.pill_rect_dip.top + cursor;
+                s.rect = rect_f(x, y, x + icon_sz, y + span);
             } else {
-                let y = pad + mag_headroom * 0.65;
-                s.rect = rect_f(cursor, y, cursor + span, y + icon_sz);
+                let x = self.pill_rect_dip.left + cursor;
+                let y = self.pill_rect_dip.top + pad;
+                s.rect = rect_f(x, y, x + span, y + icon_sz);
             }
             cursor += span + gap;
         }
         self.slots = slots;
 
-        let new_w_px = (dock_w_dip as f64 * dpi_scale).round().max(64.0) as i32;
-        let new_h_px = (dock_h_dip as f64 * dpi_scale).round().max(52.0) as i32;
+        let win_w_dip = pill_w_dip + SHADOW_PAD_X * 2.0;
+        let win_h_dip = pill_h_dip + SHADOW_PAD_TOP + SHADOW_PAD_BOTTOM;
+        let new_w_px = (win_w_dip as f64 * dpi_scale).round().max(96.0) as i32;
+        let new_h_px = (win_h_dip as f64 * dpi_scale).round().max(80.0) as i32;
+        let pill_w_px = (pill_w_dip as f64 * dpi_scale).round() as i32;
+        let pill_h_px = (pill_h_dip as f64 * dpi_scale).round() as i32;
+        let pad_x_px = (SHADOW_PAD_X as f64 * dpi_scale).round() as i32;
+        let pad_top_px = (SHADOW_PAD_TOP as f64 * dpi_scale).round() as i32;
+
         let size_changed = new_w_px != self.width_px || new_h_px != self.height_px;
         self.width_px = new_w_px;
         self.height_px = new_h_px;
@@ -1242,17 +1676,17 @@ impl DockWindowState {
         } else {
             0
         };
-        let (bx, by) = compute_dock_position_px(
+        let (pill_x_px, pill_y_px) = compute_dock_position_px(
             self.monitor.work_area,
             self.monitor.bounds,
-            self.width_px,
-            self.height_px,
+            pill_w_px,
+            pill_h_px,
             self.settings.placement,
             edge_px,
             top_inset_px,
         );
-        self.base_x_px = bx;
-        self.base_y_px = by;
+        self.win_x_px = pill_x_px - pad_x_px;
+        self.win_y_px = pill_y_px - pad_top_px;
 
         if size_changed {
             let _ = self
@@ -1261,22 +1695,21 @@ impl DockWindowState {
         }
         if reposition || size_changed {
             self.apply_animated_window_position();
-            self.update_rounded_region();
         }
     }
 
     unsafe fn apply_animated_window_position(&self) {
         let ease = cubic_ease_out(self.hide_progress);
         let slide_dist = match self.settings.placement {
-            DockPlacement::Bottom => (self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + 20.0) * ease,
-            DockPlacement::Left => -(self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 20.0) * ease,
-            DockPlacement::Right => (self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 20.0) * ease,
+            DockPlacement::Bottom => (self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
+            DockPlacement::Left => -(self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
+            DockPlacement::Right => (self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
         };
 
         let (x, y) = match self.settings.placement {
-            DockPlacement::Bottom => (self.base_x_px, self.base_y_px + slide_dist.round() as i32),
+            DockPlacement::Bottom => (self.win_x_px, self.win_y_px + slide_dist.round() as i32),
             DockPlacement::Left | DockPlacement::Right => {
-                (self.base_x_px + slide_dist.round() as i32, self.base_y_px)
+                (self.win_x_px + slide_dist.round() as i32, self.win_y_px)
             }
         };
 
@@ -1294,7 +1727,6 @@ impl DockWindowState {
     unsafe fn tick(&mut self) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        // Controleer Auto-Hide & Windows Shell-overlay wegduiken
         let mut should_hide = false;
         if self.settings.duck_dock_for_windows_shell_overlays
             && !self.settings.use_mac_dock_start_menu
@@ -1325,10 +1757,15 @@ impl DockWindowState {
                             && pt_cur.x >= b.left + b.width - 6
                     }
                 };
-                let inside_dock = pt_cur.x >= self.base_x_px - 10
-                    && pt_cur.x <= self.base_x_px + self.width_px + 10
-                    && pt_cur.y >= self.base_y_px - 10
-                    && pt_cur.y <= self.base_y_px + self.height_px + 10;
+                let dpi = self.dpi_scale();
+                let pill_l = self.win_x_px + (self.pill_rect_dip.left as f64 * dpi).round() as i32;
+                let pill_t = self.win_y_px + (self.pill_rect_dip.top as f64 * dpi).round() as i32;
+                let pill_r = self.win_x_px + (self.pill_rect_dip.right as f64 * dpi).round() as i32;
+                let pill_b = self.win_y_px + (self.pill_rect_dip.bottom as f64 * dpi).round() as i32;
+                let inside_dock = pt_cur.x >= pill_l - 10
+                    && pt_cur.x <= pill_r + 10
+                    && pt_cur.y >= pill_t - 16
+                    && pt_cur.y <= pill_b + 10;
                 should_hide = !near_edge && !inside_dock && self.hover_pos.is_none();
             }
         }
@@ -1346,10 +1783,10 @@ impl DockWindowState {
             self.apply_animated_window_position();
         }
 
-        // Vloeiende magnificatie-interpolatie
+        // Vloeiende macOS magnificatie-interpolatie (iconen kunnen echt boven de pil uit tillen!)
         let mut any_scale_delta = false;
-        let radius = (self.settings.icon_size * 2.4).max(96.0);
-        let max_boost = (self.settings.magnification_boost * 0.45).min(0.28);
+        let radius = (self.settings.icon_size * 2.5).max(100.0);
+        let max_boost = (self.settings.magnification_boost * 0.72).min(0.42);
         let vertical = self.is_vertical();
         let hover = self.hover_pos;
         let mag_on = self.settings.magnification;
@@ -1389,7 +1826,7 @@ impl DockWindowState {
             }
             let expanded = rect_f(
                 slot.rect.left - 3.0,
-                slot.rect.top - 4.0,
+                slot.rect.top - 10.0,
                 slot.rect.right + 3.0,
                 slot.rect.bottom + 4.0,
             );
@@ -1415,17 +1852,20 @@ impl DockWindowState {
         }
         let dpi = self.dpi_scale();
         let cx_dip = (slot.rect.left + slot.rect.right) * 0.5;
-        let center_x_px = self.base_x_px + (cx_dip as f64 * dpi).round() as i32;
+        let center_x_px = self.win_x_px + (cx_dip as f64 * dpi).round() as i32;
+        let pill_top_px = self.win_y_px + (self.pill_rect_dip.top as f64 * dpi).round() as i32;
+        let pill_left_px = self.win_x_px + (self.pill_rect_dip.left as f64 * dpi).round() as i32;
+        let pill_right_px = self.win_x_px + (self.pill_rect_dip.right as f64 * dpi).round() as i32;
         let (anchor_x, anchor_y, above) = match self.settings.placement {
-            DockPlacement::Bottom => (center_x_px, self.base_y_px - 8, true),
+            DockPlacement::Bottom => (center_x_px, pill_top_px - 14, true),
             DockPlacement::Left => (
-                self.base_x_px + self.width_px + 72,
-                self.base_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
+                pill_right_px + 76,
+                self.win_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
                 false,
             ),
             DockPlacement::Right => (
-                self.base_x_px - 72,
-                self.base_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
+                pill_left_px - 76,
+                self.win_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
                 false,
             ),
         };
@@ -1434,15 +1874,17 @@ impl DockWindowState {
 
     unsafe fn render(&self) {
         let ctx = &self.surface.d2d_context;
-        let w_dip = (self.width_px as f64 / self.dpi_scale()) as f32;
-        let h_dip = (self.height_px as f64 / self.dpi_scale()) as f32;
 
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-        let panel_rect = rect_f(0.0, 0.0, w_dip, h_dip);
-        let radius = (self.settings.corner_radius as f32).min(h_dip * 0.5).min(w_dip * 0.5);
-        draw_liquid_glass_panel(ctx, panel_rect, radius, &self.settings, 1.0);
+        let pill = self.pill_rect_dip;
+        let pill_w = pill.right - pill.left;
+        let pill_h = pill.bottom - pill.top;
+        let radius = (self.settings.corner_radius as f32)
+            .min(pill_h * 0.5)
+            .min(pill_w * 0.5);
+        draw_liquid_glass_panel(ctx, pill, radius, &self.settings, 1.0, true);
 
         let dark = self.settings.dark_mode;
         let (ir, ig, ib) = resolve_indicator_rgb(&self.settings.indicator_color, dark);
@@ -1451,9 +1893,9 @@ impl DockWindowState {
         for (idx, slot) in self.slots.iter().enumerate() {
             if matches!(slot.kind, SlotKind::Divider) {
                 let div_col = if dark {
-                    rgba(1.0, 1.0, 1.0, 0.24)
+                    rgba(1.0, 1.0, 1.0, 0.30)
                 } else {
-                    rgba(0.10, 0.16, 0.26, 0.22)
+                    rgba(0.10, 0.16, 0.26, 0.24)
                 };
                 if let Ok(db) = ctx.CreateSolidColorBrush(&div_col, None) {
                     if vertical {
@@ -1486,7 +1928,7 @@ impl DockWindowState {
             let cx = (slot.rect.left + slot.rect.right) * 0.5;
             let cy = (slot.rect.top + slot.rect.bottom) * 0.5;
             let lift = if !vertical {
-                (draw_h - base_h) * 0.35
+                (draw_h - base_h) * 0.62
             } else {
                 0.0
             };
@@ -1500,26 +1942,18 @@ impl DockWindowState {
 
             // Optionele Tahoe glas-tegel achtergrond of hover-gloed
             if self.settings.show_icon_backgrounds || is_hovered {
-                let bg_alpha = if is_hovered {
-                    if dark { 0.22 } else { 0.42 }
-                } else if dark {
-                    0.11
+                let tile_rad = (draw_w * 0.25).clamp(7.0, 15.0);
+                let top_col = if is_hovered {
+                    rgba(1.0, 1.0, 1.0, if dark { 0.32 } else { 0.62 })
                 } else {
-                    0.26
+                    rgba(1.0, 1.0, 1.0, if dark { 0.16 } else { 0.42 })
                 };
-                let tile_rr = D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: (draw_w * 0.24).clamp(6.0, 14.0),
-                    radiusY: (draw_w * 0.24).clamp(6.0, 14.0),
+                let bot_col = if is_hovered {
+                    rgba(0.73, 0.90, 0.99, if dark { 0.18 } else { 0.38 })
+                } else {
+                    rgba(1.0, 1.0, 1.0, if dark { 0.06 } else { 0.18 })
                 };
-                if let Ok(bg_b) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, bg_alpha), None) {
-                    ctx.FillRoundedRectangle(&tile_rr, &bg_b);
-                }
-                if is_hovered {
-                    if let Ok(rim) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.36), None) {
-                        ctx.DrawRoundedRectangle(&tile_rr, &rim, 1.0, None);
-                    }
-                }
+                draw_gradient_tile(ctx, r, tile_rad, top_col, bot_col);
             }
 
             match &slot.kind {
@@ -1579,33 +2013,18 @@ impl DockWindowState {
             }
         }
 
-        let palette: [(f32, f32, f32); 6] = [
-            (0.16, 0.56, 0.96),
-            (0.54, 0.36, 0.92),
-            (0.12, 0.74, 0.56),
-            (0.95, 0.56, 0.18),
-            (0.90, 0.32, 0.44),
-            (0.20, 0.68, 0.86),
+        let palette: [(windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F, windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F); 6] = [
+            (rgba(0.22, 0.74, 0.97, 0.96), rgba(0.14, 0.42, 0.92, 0.96)),
+            (rgba(0.66, 0.55, 0.98, 0.96), rgba(0.42, 0.24, 0.86, 0.96)),
+            (rgba(0.20, 0.83, 0.60, 0.96), rgba(0.06, 0.58, 0.46, 0.96)),
+            (rgba(0.98, 0.68, 0.20, 0.96), rgba(0.90, 0.36, 0.14, 0.96)),
+            (rgba(0.98, 0.44, 0.52, 0.96), rgba(0.84, 0.18, 0.36, 0.96)),
+            (rgba(0.26, 0.78, 0.92, 0.96), rgba(0.10, 0.48, 0.78, 0.96)),
         ];
-        let (cr, cg, cb) = palette[color_seed % palette.len()];
-        let inset = 3.0;
-        let inner = rect_f(
-            r.left + inset,
-            r.top + inset,
-            r.right - inset,
-            r.bottom - inset,
-        );
-        let rad = ((inner.right - inner.left) * 0.24).clamp(6.0, 14.0);
-        if let Ok(b) = ctx.CreateSolidColorBrush(&rgba(cr, cg, cb, 0.95), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &b,
-            );
-        }
+        let (c_top, c_bot) = palette[color_seed % palette.len()];
+        let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
+        let rad = ((inner.right - inner.left) * 0.25).clamp(6.0, 14.0);
+        draw_gradient_tile(ctx, inner, rad, c_top, c_bot);
         let letter: String = name
             .chars()
             .next()
@@ -1622,21 +2041,18 @@ impl DockWindowState {
     ) {
         let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
         let rad = ((inner.right - inner.left) * 0.26).clamp(6.0, 14.0);
-        if let Ok(bg) = ctx.CreateSolidColorBrush(&rgba(0.12, 0.52, 0.96, 0.92), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &bg,
-            );
-        }
+        draw_gradient_tile(
+            ctx,
+            inner,
+            rad,
+            rgba(0.22, 0.74, 0.98, 0.96),
+            rgba(0.10, 0.36, 0.88, 0.96),
+        );
         let cx = (inner.left + inner.right) * 0.5;
         let cy = (inner.top + inner.bottom) * 0.5;
         let cell = (inner.right - inner.left) * 0.20;
         let g = 2.2;
-        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
+        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.97), None) {
             let cells = [
                 rect_f(cx - cell - g * 0.5, cy - cell - g * 0.5, cx - g * 0.5, cy - g * 0.5),
                 rect_f(cx + g * 0.5, cy - cell - g * 0.5, cx + cell + g * 0.5, cy - g * 0.5),
@@ -1663,20 +2079,17 @@ impl DockWindowState {
     ) {
         let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
         let rad = ((inner.right - inner.left) * 0.26).clamp(6.0, 14.0);
-        if let Ok(bg) = ctx.CreateSolidColorBrush(&rgba(0.24, 0.44, 0.72, 0.86), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &bg,
-            );
-        }
+        draw_gradient_tile(
+            ctx,
+            inner,
+            rad,
+            rgba(0.38, 0.65, 0.98, 0.94),
+            rgba(0.24, 0.34, 0.78, 0.94),
+        );
         let cx = (inner.left + inner.right) * 0.5 - 2.0;
         let cy = (inner.top + inner.bottom) * 0.5 - 2.0;
         let rad_lens = (inner.right - inner.left) * 0.18;
-        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
+        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.97), None) {
             ctx.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: pt(cx, cy),
@@ -1705,27 +2118,18 @@ impl DockWindowState {
     ) {
         let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
         let rad = ((inner.right - inner.left) * 0.26).clamp(6.0, 14.0);
-        let bg_col = if has_items {
-            rgba(0.32, 0.42, 0.54, 0.88)
+        let (c_top, c_bot) = if has_items {
+            (rgba(0.42, 0.54, 0.70, 0.94), rgba(0.22, 0.30, 0.44, 0.94))
         } else {
-            rgba(0.24, 0.29, 0.38, 0.82)
+            (rgba(0.34, 0.40, 0.52, 0.90), rgba(0.18, 0.22, 0.32, 0.90))
         };
-        if let Ok(bg) = ctx.CreateSolidColorBrush(&bg_col, None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &bg,
-            );
-        }
+        draw_gradient_tile(ctx, inner, rad, c_top, c_bot);
+
         let cx = (inner.left + inner.right) * 0.5;
         let cy = (inner.top + inner.bottom) * 0.5;
         let w = (inner.right - inner.left) * 0.36;
         let h = (inner.bottom - inner.top) * 0.42;
-        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(0.96, 0.98, 1.0, 0.94), None) {
-            // Deksel
+        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(0.96, 0.98, 1.0, 0.95), None) {
             ctx.DrawLine(
                 pt(cx - w * 0.62, cy - h * 0.46),
                 pt(cx + w * 0.62, cy - h * 0.46),
@@ -1740,7 +2144,6 @@ impl DockWindowState {
                 2.0,
                 None,
             );
-            // Bak
             let body = rect_f(cx - w * 0.48, cy - h * 0.32, cx + w * 0.48, cy + h * 0.58);
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -1753,7 +2156,7 @@ impl DockWindowState {
                 None,
             );
             if has_items {
-                if let Ok(paper) = ctx.CreateSolidColorBrush(&rgba(0.75, 0.90, 1.0, 0.78), None) {
+                if let Ok(paper) = ctx.CreateSolidColorBrush(&rgba(0.75, 0.92, 1.0, 0.82), None) {
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: rect_f(
@@ -1779,20 +2182,17 @@ impl DockWindowState {
     ) {
         let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
         let rad = ((inner.right - inner.left) * 0.26).clamp(6.0, 14.0);
-        if let Ok(bg) = ctx.CreateSolidColorBrush(&rgba(0.14, 0.68, 0.56, 0.88), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &bg,
-            );
-        }
+        draw_gradient_tile(
+            ctx,
+            inner,
+            rad,
+            rgba(0.20, 0.83, 0.60, 0.96),
+            rgba(0.06, 0.54, 0.46, 0.96),
+        );
         let cx = (inner.left + inner.right) * 0.5;
         let cy = (inner.top + inner.bottom) * 0.5;
         let arm = (inner.right - inner.left) * 0.22;
-        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.96), None) {
+        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 0.98), None) {
             ctx.DrawLine(pt(cx - arm, cy), pt(cx + arm, cy), &wb, 2.4, None);
             ctx.DrawLine(pt(cx, cy - arm), pt(cx, cy + arm), &wb, 2.4, None);
         }
@@ -1805,21 +2205,18 @@ impl DockWindowState {
     ) {
         let inner = rect_f(r.left + 3.0, r.top + 3.0, r.right - 3.0, r.bottom - 3.0);
         let rad = ((inner.right - inner.left) * 0.26).clamp(6.0, 14.0);
-        if let Ok(bg) = ctx.CreateSolidColorBrush(&rgba(0.36, 0.40, 0.48, 0.92), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: inner,
-                    radiusX: rad,
-                    radiusY: rad,
-                },
-                &bg,
-            );
-        }
+        draw_gradient_tile(
+            ctx,
+            inner,
+            rad,
+            rgba(0.46, 0.52, 0.64, 0.95),
+            rgba(0.22, 0.26, 0.36, 0.95),
+        );
         let cx = (inner.left + inner.right) * 0.5;
         let cy = (inner.top + inner.bottom) * 0.5;
         let outer_r = (inner.right - inner.left) * 0.24;
         let inner_r = outer_r * 0.48;
-        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(0.95, 0.97, 1.0, 0.96), None) {
+        if let Ok(wb) = ctx.CreateSolidColorBrush(&rgba(0.96, 0.98, 1.0, 0.97), None) {
             ctx.DrawEllipse(
                 &D2D1_ELLIPSE {
                     point: pt(cx, cy),
@@ -1874,13 +2271,13 @@ impl DockWindowState {
 
         let style = self.settings.indicator_style.to_ascii_lowercase();
         if style == "glow" {
-            if let Ok(glow_b) = ctx.CreateSolidColorBrush(&rgba(color.0, color.1, color.2, 0.35), None)
+            if let Ok(glow_b) = ctx.CreateSolidColorBrush(&rgba(color.0, color.1, color.2, 0.42), None)
             {
                 ctx.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: pt(ix, iy),
-                        radiusX: 5.0,
-                        radiusY: 5.0,
+                        radiusX: 5.5,
+                        radiusY: 5.5,
                     },
                     &glow_b,
                 );
@@ -2100,7 +2497,30 @@ unsafe extern "system" fn dock_wnd_proc(
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut DockWindowState;
 
     match msg {
-        WM_NCHITTEST => LRESULT(1), // HTCLIENT
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+                    let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+                    let dpi = st.dpi_scale() as f32;
+                    let lx = (sx - rc.left) as f32 / dpi;
+                    let ly = (sy - rc.top) as f32 / dpi;
+                    let interactive = rect_f(
+                        st.pill_rect_dip.left - 4.0,
+                        st.pill_rect_dip.top - 14.0,
+                        st.pill_rect_dip.right + 4.0,
+                        st.pill_rect_dip.bottom + 4.0,
+                    );
+                    if rect_contains(interactive, lx, ly) {
+                        return LRESULT(1); // HTCLIENT
+                    }
+                    return LRESULT(-1); // HTTRANSPARENT: laat klikken door schaduwmarge door!
+                }
+            }
+            LRESULT(1)
+        }
         WM_SETCURSOR => {
             if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
                 SetCursor(arrow);
@@ -2296,10 +2716,10 @@ unsafe extern "system" fn dock_wnd_proc(
     {
       path: 'src/render/d2d_topbar.rs',
       language: 'rust',
-      summary: 'Direct2D + Windows 11 Acrylic Liquid Glass bovenbalk met AppBar (ABE_TOP), fullscreen auto-hide, MacDock-menu, Wi-Fi/Volume/Batterij/Bel-iconen en live NL klok',
+      summary: 'Direct2D + kristalheldere lage-alfa Acrylic Tahoe Liquid Glass bovenbalk met AppBar (ABE_TOP), fullscreen auto-hide, MacDock-gem menu, Wi-Fi/Volume/Batterij/Bel en live NL klok',
       content: `use crate::render::glass::{
-    draw_liquid_glass_panel, draw_text_line, make_text_format, pt, rect_contains, rect_f, rgba,
-    D2dSurface, WM_MOUSELEAVE_CODE,
+    draw_gradient_tile, draw_text_line, draw_topbar_liquid_glass, make_text_format, pt,
+    rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
 };
 use crate::settings::{resolve_tint_rgb, DockSettings};
 use crate::state::{
@@ -2307,7 +2727,7 @@ use crate::state::{
     update_settings, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::appbar::{is_fullscreen_window_on_monitor, TopBarAppBar};
-use crate::win32::backdrop::apply_window_backdrop;
+use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::MonitorDescriptor;
 use crate::win32::shell_launch::{
     format_dutch_clock_now, get_foreground_app_label, open_notification_center, open_quick_settings,
@@ -2356,7 +2776,7 @@ struct TopBarState {
     active_app: String,
     clock_text: String,
     battery: BatteryStatus,
-    hover_zone: u8, // 0=none, 1=brand, 2=quick, 3=bell/clock
+    hover_zone: u8,
     tracking_mouse: bool,
     brand_rect: D2D_RECT_F,
     quick_rect: D2D_RECT_F,
@@ -2483,6 +2903,7 @@ impl TopBarState {
         );
         apply_window_backdrop(
             self.hwnd,
+            BackdropMode::CrystalAcrylic,
             &self.settings.glass_material,
             self.settings.dark_mode,
             false,
@@ -2593,25 +3014,24 @@ impl TopBarState {
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
 
-        draw_liquid_glass_panel(ctx, rect_f(0.0, 0.0, w, h), 0.0, &self.settings, 0.94);
+        draw_topbar_liquid_glass(ctx, rect_f(0.0, 0.0, w, h), &self.settings);
 
         let fg = if dark {
             rgba(0.96, 0.98, 1.0, 0.96)
         } else {
-            rgba(0.08, 0.12, 0.18, 0.95)
+            rgba(0.06, 0.09, 0.16, 0.95)
         };
         let muted = if dark {
-            rgba(0.84, 0.90, 0.98, 0.78)
+            rgba(0.86, 0.91, 0.98, 0.82)
         } else {
-            rgba(0.18, 0.24, 0.34, 0.78)
+            rgba(0.20, 0.25, 0.34, 0.82)
         };
         let hover_bg = if dark {
-            rgba(1.0, 1.0, 1.0, 0.14)
+            rgba(1.0, 1.0, 1.0, 0.15)
         } else {
-            rgba(0.0, 0.0, 0.0, 0.08)
+            rgba(0.06, 0.09, 0.16, 0.10)
         };
 
-        // Hover pill highlights
         if self.hover_zone != 0 {
             let hr = match self.hover_zone {
                 1 => self.brand_rect,
@@ -2630,22 +3050,20 @@ impl TopBarState {
             }
         }
 
-        // Links: MacDock knop (glow dot + label) + actieve app
-        if let Ok(accent) = ctx.CreateSolidColorBrush(&rgba(0.24, 0.74, 0.99, 0.98), None) {
-            ctx.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: pt(18.0, h * 0.5),
-                    radiusX: 4.5,
-                    radiusY: 4.5,
-                },
-                &accent,
-            );
-        }
+        // Links: 45-graden MacDock-gem badge (#38BDF8 -> #818CF8) + titel + actieve app
+        let gem_r = rect_f(13.0, h * 0.5 - 5.5, 24.0, h * 0.5 + 5.5);
+        draw_gradient_tile(
+            ctx,
+            gem_r,
+            3.2,
+            rgba(0.22, 0.74, 0.97, 0.98),
+            rgba(0.51, 0.55, 0.97, 0.98),
+        );
         draw_text_line(
             ctx,
             &self.brand_fmt,
             "MacDock",
-            rect_f(28.0, 0.0, 102.0, h),
+            rect_f(30.0, 0.0, 102.0, h),
             fg,
         );
         draw_text_line(
@@ -2656,10 +3074,8 @@ impl TopBarState {
             muted,
         );
 
-        // Rechts: Wi-Fi + Volume + Batterij (Quick Settings) | Bel + NL Klok
         let cy = h * 0.5;
         if let Ok(icon_b) = ctx.CreateSolidColorBrush(&fg, None) {
-            // Wi-Fi bogen
             let wx = self.quick_rect.left + 16.0;
             let wy = cy + 4.0;
             ctx.FillEllipse(
@@ -2674,7 +3090,6 @@ impl TopBarState {
             ctx.DrawLine(pt(wx - 5.5, wy - 5.6), pt(wx + 5.5, wy - 5.6), &icon_b, 1.3, None);
             ctx.DrawLine(pt(wx - 7.5, wy - 8.4), pt(wx + 7.5, wy - 8.4), &icon_b, 1.3, None);
 
-            // Volume luidspreker
             let vx = wx + 22.0;
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -2689,7 +3104,6 @@ impl TopBarState {
             ctx.DrawLine(pt(vx + 3.5, cy - 5.0), pt(vx + 3.5, cy + 5.0), &icon_b, 1.4, None);
             ctx.DrawLine(pt(vx + 6.5, cy - 3.0), pt(vx + 6.5, cy + 3.0), &icon_b, 1.3, None);
 
-            // Live batterij-capsule indien laptop/accu aanwezig
             if self.battery.has_battery {
                 let bx = vx + 16.0;
                 let bw = 20.0;
@@ -2746,7 +3160,6 @@ impl TopBarState {
                 );
             }
 
-            // Notificatie-bel icoon
             let nx = self.clock_rect.left + 13.0;
             ctx.DrawRoundedRectangle(
                 &D2D1_ROUNDED_RECT {

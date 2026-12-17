@@ -25,16 +25,27 @@ pub mod taskbar;
     {
       path: 'src/win32/backdrop.rs',
       language: 'rust',
-      summary: 'Echte Windows 11 DWM Acrylic blur (DWMSBT_TRANSIENTWINDOW), afgeronde hoeken, donkere modus en SetWindowCompositionAttribute fallback',
+      summary: 'Windows 11 glas-backdrop beheer: transparante premultiplied DirectComposition voor Dock (met zachte schaduw & prismaglas), low-alpha CrystalAcrylic voor TopBar/Startmenu en native afgeronde hoeken voor sleepbare Tahoe-vensters',
       content: `use windows::core::{s, w};
 use windows::Win32::Foundation::{BOOL, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE, DWM_WINDOW_CORNER_PREFERENCE,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_NONE, DWMWA_BORDER_COLOR,
+    DWMWA_COLOR_NONE, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND, DWM_SYSTEMBACKDROP_TYPE,
+    DWM_WINDOW_CORNER_PREFERENCE,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackdropMode {
+    /// Zuiver per-pixel transparant DirectComposition venster (geen grijze DWM-waas, geen hoekclipping, volledige slagschaduw)
+    ClearTransparent,
+    /// Kristalheldere lage-alfa Windows 11 Acrylic blur zonder zware grijze DWMSBT-plaat (ideaal voor TopBar & Startmenu)
+    CrystalAcrylic,
+    /// Native Windows 11 afgeronde hoeken & schaduw zonder sleep-lag (ideaal voor sleepbare Tahoe Instellingen / App-kiezer)
+    NativeRoundNoBlur,
+}
 
 #[repr(C)]
 struct AccentPolicy {
@@ -58,11 +69,10 @@ const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
 type SetWindowCompositionAttributeFn =
     unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
 
-/// Past echte Windows 11 Acrylic backdrop blur, DWM afgeronde hoeken en donkere modus toe.
-/// Bij material == "solid" wordt de blur uitgeschakeld; op oudere builds wordt automatisch
-/// teruggevallen op SetWindowCompositionAttribute (ACCENT_ENABLE_ACRYLICBLURBEHIND).
+/// Configureert de Windows 11 DWM-backdrop zonder de doffe grijze DWMSBT_TRANSIENTWINDOW-waas.
 pub fn apply_window_backdrop(
     hwnd: HWND,
+    mode: BackdropMode,
     material: &str,
     dark_mode: bool,
     rounded_corners: bool,
@@ -72,17 +82,9 @@ pub fn apply_window_backdrop(
         return;
     }
 
-    let enable_blur = !material.eq_ignore_ascii_case("solid");
+    let is_solid = material.eq_ignore_ascii_case("solid");
 
     unsafe {
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
         let dark_val: BOOL = BOOL(if dark_mode { 1 } else { 0 });
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -91,10 +93,15 @@ pub fn apply_window_backdrop(
             std::mem::size_of::<BOOL>() as u32,
         );
 
-        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = if rounded_corners {
-            DWMWCP_ROUND
-        } else {
-            DWMWCP_DONOTROUND
+        let corner_pref: DWM_WINDOW_CORNER_PREFERENCE = match mode {
+            BackdropMode::ClearTransparent => DWMWCP_DONOTROUND,
+            _ => {
+                if rounded_corners {
+                    DWMWCP_ROUND
+                } else {
+                    DWMWCP_DONOTROUND
+                }
+            }
         };
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -103,25 +110,53 @@ pub fn apply_window_backdrop(
             std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
         );
 
-        let backdrop_type: DWM_SYSTEMBACKDROP_TYPE = if enable_blur {
-            DWMSBT_TRANSIENTWINDOW
-        } else {
-            DWMSBT_NONE
-        };
-        let dwm_res = DwmSetWindowAttribute(
+        // Altijd DWMSBT_NONE zodat Windows 11 geen doffe grijze Acrylic-plaat over ons Liquid Glass legt
+        let none_backdrop: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
+        let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop_type as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
+            &none_backdrop as *const DWM_SYSTEMBACKDROP_TYPE as *const _,
             std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
         );
 
-        if dwm_res.is_err() {
-            apply_swca_acrylic_fallback(hwnd, enable_blur, dark_mode, tint_rgb);
+        // Schakel de standaard Windows 11 1px DWM-rand uit zodat er geen onzichtbare rechthoek
+        // rond de zwevende Dock-schaduw of dubbele rand rond Tahoe-vensters verschijnt.
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
+
+        match mode {
+            BackdropMode::CrystalAcrylic if !is_solid => {
+                let margins = MARGINS {
+                    cxLeftWidth: -1,
+                    cxRightWidth: -1,
+                    cyTopHeight: -1,
+                    cyBottomHeight: -1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+                // Ultra-heldere lage-alfa Acrylic blur (14% tint) zodat de achtergrond subtiel vervaagt
+                // terwijl het Direct2D Tahoe Liquid Glass prisma en lichtreflecties kristalhelder blijven.
+                apply_swca_acrylic(hwnd, true, dark_mode, tint_rgb);
+            }
+            _ => {
+                let zero_margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: 0,
+                    cyBottomHeight: 0,
+                };
+                let _ = DwmExtendFrameIntoClientArea(hwnd, &zero_margins);
+                apply_swca_acrylic(hwnd, false, dark_mode, tint_rgb);
+            }
         }
     }
 }
 
-unsafe fn apply_swca_acrylic_fallback(
+unsafe fn apply_swca_acrylic(
     hwnd: HWND,
     enable: bool,
     dark_mode: bool,
@@ -138,7 +173,8 @@ unsafe fn apply_swca_acrylic_fallback(
     let r = (tint_rgb.0.clamp(0.0, 1.0) * 255.0).round() as u32;
     let g = (tint_rgb.1.clamp(0.0, 1.0) * 255.0).round() as u32;
     let b = (tint_rgb.2.clamp(0.0, 1.0) * 255.0).round() as u32;
-    let a: u32 = if dark_mode { 0x66 } else { 0x88 };
+    // Lage alfa (0x20 donker / 0x36 licht) voorkomt grijze modder en geeft echte kristal-blur
+    let a: u32 = if dark_mode { 0x20 } else { 0x36 };
     let abgr = (a << 24) | (b << 16) | (g << 8) | r;
 
     let mut policy = AccentPolicy {

@@ -330,15 +330,19 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
   const d2dSettings = rustFiles.find((f) => f.path === 'src/render/d2d_settings.rs')!.content;
   const d2dPopovers = rustFiles.find((f) => f.path === 'src/render/d2d_popovers.rs')!.content;
   assert.ok(
-    backdropRs.includes('DWMSBT_TRANSIENTWINDOW') &&
+    backdropRs.includes('BackdropMode::ClearTransparent') &&
+      backdropRs.includes('BackdropMode::CrystalAcrylic') &&
       backdropRs.includes('DwmExtendFrameIntoClientArea') &&
       backdropRs.includes('SetWindowCompositionAttribute') &&
       glassRs.includes('DCompositionCreateDevice') &&
       glassRs.includes('D2D1CreateFactory') &&
       glassRs.includes('draw_liquid_glass_panel') &&
+      glassRs.includes('draw_tahoe_window_surface') &&
+      glassRs.includes('draw_soft_drop_shadow') &&
+      glassRs.includes('draw_fresnel_light_beam') &&
       glassRs.includes('CreateLinearGradientBrush') &&
       glassRs.includes('draw_mini_dock_preview'),
-    'Rust project must implement real Windows 11 DWM Acrylic blur + Direct2D Tahoe Liquid Glass specular rendering',
+    'Rust project must implement chromatic Fresnel Tahoe Liquid Glass, soft drop shadow, and crystal low-alpha Acrylic backdrop',
   );
   assert.ok(
     d2dDock.includes('WS_EX_NOREDIRECTIONBITMAP') &&
