@@ -318,7 +318,7 @@ export function buildQuickPlacementPatch(
   };
 }
 
-const VALID_PLACEMENTS = new Set<DockPlacement>(['Bottom', 'Left', 'Right']);
+const VALID_PLACEMENTS = new Set<DockPlacement>(['Bottom', 'Top', 'Left', 'Right']);
 const VALID_THEMES = new Set<ThemePreference>(['dark', 'light', 'system']);
 const VALID_WALLPAPERS = new Set<WallpaperId>([
   'sonoma-horizon',
@@ -685,7 +685,9 @@ export function resolveMonitorPlacement(
   let xPx = target.workLeftPx + Math.round((target.workWidthPx - dockWidthPx) / 2);
   let yPx = target.workTopPx + target.workHeightPx - dockHeightPx - marginPx;
 
-  if (placement === 'Left') {
+  if (placement === 'Top') {
+    yPx = target.workTopPx + marginPx;
+  } else if (placement === 'Left') {
     xPx = target.workLeftPx + marginPx;
     yPx = target.workTopPx + Math.round((target.workHeightPx - dockHeightPx) / 2);
   } else if (placement === 'Right') {
@@ -765,7 +767,7 @@ export function computeMultiMonitorPreviewLayout(
   const virtualHeightPx = Math.max(1, virtualMaxY - virtualMinY);
 
   const itemCount = Math.max(1, settings.pinnedItems.length);
-  const isHorizontal = settings.placement === 'Bottom';
+  const isHorizontal = settings.placement === 'Bottom' || settings.placement === 'Top';
   const dockLengthDip = itemCount * (settings.iconSize + 10) + 28;
   const dockThicknessDip = settings.iconSize + 24;
   const dockWidthDip = isHorizontal ? dockLengthDip : dockThicknessDip;

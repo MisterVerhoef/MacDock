@@ -183,7 +183,8 @@ namespace MacDock.Native
     {
         Bottom = 0,
         Left = 1,
-        Right = 2
+        Right = 2,
+        Top = 3
     }
 
     public enum StartMenuCategory
@@ -1821,6 +1822,10 @@ ${seededPinsNativeCSharp}
 
             switch (placement)
             {
+                case DockPlacement.Top:
+                    targetX = areaLeft + (areaWidth - winWidthPx) / 2;
+                    targetY = areaTop - topShadowPadPx + offsetPx;
+                    break;
                 case DockPlacement.Left:
                     targetX = areaLeft - shadowPadPx + offsetPx;
                     targetY = areaTop + (areaHeight - winHeightPx) / 2;
@@ -1888,6 +1893,10 @@ ${seededPinsNativeCSharp}
 
             switch (placement)
             {
+                case DockPlacement.Top:
+                    targetX = areaLeft + (areaWidth - menuWidthPx) / 2;
+                    targetY = areaTop + dockClearancePx;
+                    break;
                 case DockPlacement.Left:
                     targetX = areaLeft + dockClearancePx;
                     targetY = areaTop + (areaHeight - menuHeightPx) / 2;
@@ -2953,8 +2962,8 @@ ${seededPinsNativeCSharp}
             sidebarFooter.Children.Add(quickPosHeader);
 
             Border quickPosCtrl = CreateSegmentedControl(
-                new string[] { "Left", "Bottom", "Right" },
-                new string[] { "Links", "Onder", "Rechts" },
+                new string[] { "Left", "Bottom", "Top", "Right" },
+                new string[] { "Links", "Onder", "Boven", "Rechts" },
                 _settings.Placement.ToString(),
                 dark,
                 fgPrimary,
@@ -2964,6 +2973,7 @@ ${seededPinsNativeCSharp}
                     DockPlacement nextPlacement = DockPlacement.Bottom;
                     if (val == "Left") nextPlacement = DockPlacement.Left;
                     else if (val == "Right") nextPlacement = DockPlacement.Right;
+                    else if (val == "Top") nextPlacement = DockPlacement.Top;
                     _settings.Placement = nextPlacement;
                     if (_settings.EdgeOffset < 12.0)
                     {
@@ -3177,7 +3187,11 @@ ${seededPinsNativeCSharp}
             bool isSolid = (material == "solid");
 
             string matLabel = isLiquid ? "Liquid Glass" : (isSolid ? "Effen" : "Matglas");
-            string placeLabel = _settings.Placement == DockPlacement.Left ? "Links" : (_settings.Placement == DockPlacement.Right ? "Rechts" : "Onderkant");
+            string placeLabel = _settings.Placement == DockPlacement.Left
+                ? "Links"
+                : (_settings.Placement == DockPlacement.Right
+                    ? "Rechts"
+                    : (_settings.Placement == DockPlacement.Top ? "Bovenkant" : "Onderkant"));
 
             if (_previewMetaLeft != null)
             {
@@ -4040,14 +4054,18 @@ ${seededPinsNativeCSharp}
         {
             body.Children.Add(CreateGroupHeading("Schermrand & plaatsing", fgSecondary));
             StackPanel placeRows = new StackPanel();
-            string curPlace = _settings.Placement == DockPlacement.Left ? "Left" : (_settings.Placement == DockPlacement.Right ? "Right" : "Bottom");
+            string curPlace = _settings.Placement == DockPlacement.Left
+                ? "Left"
+                : (_settings.Placement == DockPlacement.Right
+                    ? "Right"
+                    : (_settings.Placement == DockPlacement.Top ? "Top" : "Bottom"));
 
             placeRows.Children.Add(CreateSettingRow(
                 "Plaatsing op scherm",
                 "Kies aan welke schermrand de zwevende MacDock verankerd wordt.",
                 CreateSegmentedControl(
-                    new string[] { "Bottom", "Left", "Right" },
-                    new string[] { "Onderkant", "Links", "Rechts" },
+                    new string[] { "Bottom", "Top", "Left", "Right" },
+                    new string[] { "Onder", "Boven", "Links", "Rechts" },
                     curPlace,
                     dark,
                     fgPrimary,
@@ -4056,6 +4074,7 @@ ${seededPinsNativeCSharp}
                     {
                         if (val == "Left") _settings.Placement = DockPlacement.Left;
                         else if (val == "Right") _settings.Placement = DockPlacement.Right;
+                        else if (val == "Top") _settings.Placement = DockPlacement.Top;
                         else _settings.Placement = DockPlacement.Bottom;
                         _onApplySettings(_settings, false);
                         RebuildUi();
@@ -5493,10 +5512,11 @@ ${seededPinsNativeCSharp}
             double monitorWidthDip = _monitor.BoundsWidthPx / dpiFactor;
             double monitorHeightDip = _monitor.BoundsHeightPx / dpiFactor;
             double topBarDip = _settings.ShowTopMenuBar ? TopMenuBarWindow.TopBarHeightDip : 0.0;
-            double verticalAllowance = _settings.Placement == DockPlacement.Bottom
+            bool isHorizDock = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
+            double verticalAllowance = isHorizDock
                 ? (monitorHeightDip - topBarDip - _dockSpanDip - _settings.EdgeOffset - 42.0)
                 : (monitorHeightDip - topBarDip - 48.0);
-            double horizontalAllowance = _settings.Placement == DockPlacement.Bottom
+            double horizontalAllowance = isHorizDock
                 ? (monitorWidthDip - 48.0)
                 : (monitorWidthDip - _dockSpanDip - _settings.EdgeOffset - 48.0);
 
@@ -5839,6 +5859,7 @@ ${seededPinsNativeCSharp}
             double startX = 0.0;
             double startY = 0.0;
             if (_settings.Placement == DockPlacement.Bottom) startY = 12.0;
+            else if (_settings.Placement == DockPlacement.Top) startY = -12.0;
             else if (_settings.Placement == DockPlacement.Left) startX = -12.0;
             else startX = 12.0;
 
@@ -7418,7 +7439,7 @@ ${seededPinsNativeCSharp}
 
         public double GetVisualDockSpanDip()
         {
-            if (_settings.Placement == DockPlacement.Bottom)
+            if (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top)
             {
                 return _dockSurface.ActualHeight > 20.0 ? _dockSurface.ActualHeight : (_settings.IconSize + 36.0);
             }
@@ -7627,6 +7648,13 @@ ${seededPinsNativeCSharp}
                 {
                     atEdge = cursor.Y >= bottom - triggerBandPx;
                 }
+                else if (_settings.Placement == DockPlacement.Top)
+                {
+                    int topZonePx = _settings.ShowTopMenuBar
+                        ? (int)Math.Round(TopMenuBarWindow.TopBarHeightDip * dpiScale) + triggerBandPx
+                        : triggerBandPx;
+                    atEdge = cursor.Y <= top + topZonePx;
+                }
                 else if (_settings.Placement == DockPlacement.Left)
                 {
                     atEdge = cursor.X <= left + triggerBandPx;
@@ -7675,7 +7703,8 @@ ${seededPinsNativeCSharp}
                 return;
 
             _visualShown = shouldShow;
-            double span = _settings.Placement == DockPlacement.Bottom
+            bool isHorizontalSpan = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
+            double span = isHorizontalSpan
                 ? (ActualHeight > 0 ? ActualHeight : _settings.IconSize + 44.0)
                 : (ActualWidth > 0 ? ActualWidth : _settings.IconSize + 44.0);
             double hiddenDistance = Math.Max(96.0, span + _settings.EdgeOffset + 16.0);
@@ -7687,6 +7716,10 @@ ${seededPinsNativeCSharp}
                 if (_settings.Placement == DockPlacement.Bottom)
                 {
                     targetY = hiddenDistance;
+                }
+                else if (_settings.Placement == DockPlacement.Top)
+                {
+                    targetY = -(hiddenDistance + (_settings.ShowTopMenuBar ? TopMenuBarWindow.TopBarHeightDip : 0.0));
                 }
                 else if (_settings.Placement == DockPlacement.Left)
                 {
@@ -7800,7 +7833,7 @@ ${seededPinsNativeCSharp}
             bool isSolid = string.Equals(_settings.GlassMaterial, "solid", StringComparison.OrdinalIgnoreCase);
             double radius = DockItemIdentity.Clamp(_settings.CornerRadius, 0, 32);
             double pad = DockItemIdentity.Clamp(_settings.DockPadding, 4, 18);
-            bool horizontal = _settings.Placement == DockPlacement.Bottom;
+            bool horizontal = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             _dockSurface.CornerRadius = new CornerRadius(radius);
             _dockItemsPanel.Margin = horizontal
@@ -8119,7 +8152,7 @@ ${seededPinsNativeCSharp}
         private Border CreateDockDivider()
         {
             double size = _settings.IconSize;
-            bool horizontal = _settings.Placement == DockPlacement.Bottom;
+            bool horizontal = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border divider = new Border();
             divider.Background = new SolidColorBrush(_settings.DarkMode
@@ -8234,7 +8267,7 @@ ${seededPinsNativeCSharp}
             stack.Children.Add(spacerDot);
 
             double halfGap = DockItemIdentity.Clamp(_settings.IconSpacing, 2, 18) / 2.0;
-            bool horizontalTile = _settings.Placement == DockPlacement.Bottom;
+            bool horizontalTile = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border container = new Border();
             container.Margin = horizontalTile
@@ -8351,7 +8384,7 @@ ${seededPinsNativeCSharp}
             stack.Children.Add(indicator);
 
             double halfGap = DockItemIdentity.Clamp(_settings.IconSpacing, 2, 18) / 2.0;
-            bool horizontalTile = _settings.Placement == DockPlacement.Bottom;
+            bool horizontalTile = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border container = new Border();
             container.Margin = horizontalTile
@@ -8475,7 +8508,7 @@ ${seededPinsNativeCSharp}
             stack.Children.Add(spacerDot);
 
             double halfGap = DockItemIdentity.Clamp(_settings.IconSpacing, 2, 18) / 2.0;
-            bool horizontalTile = _settings.Placement == DockPlacement.Bottom;
+            bool horizontalTile = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border container = new Border();
             container.Margin = horizontalTile
@@ -8635,7 +8668,7 @@ ${seededPinsNativeCSharp}
             stack.Children.Add(spacerDot);
 
             double halfGap = DockItemIdentity.Clamp(_settings.IconSpacing, 2, 18) / 2.0;
-            bool horizontalTile = _settings.Placement == DockPlacement.Bottom;
+            bool horizontalTile = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border container = new Border();
             container.Margin = horizontalTile
@@ -8759,7 +8792,7 @@ ${seededPinsNativeCSharp}
             stack.Children.Add(indicator);
 
             double halfGap = DockItemIdentity.Clamp(_settings.IconSpacing, 2, 18) / 2.0;
-            bool horizontalTile = _settings.Placement == DockPlacement.Bottom;
+            bool horizontalTile = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             Border container = new Border();
             container.Margin = horizontalTile
@@ -8843,6 +8876,13 @@ ${seededPinsNativeCSharp}
             bottomItem.IsChecked = (_settings.Placement == DockPlacement.Bottom);
             bottomItem.Click += delegate(object s, RoutedEventArgs e) { SetPlacement(DockPlacement.Bottom); };
             menu.Items.Add(bottomItem);
+
+            MenuItem topItem = new MenuItem();
+            topItem.Header = "Plaatsing: Bovenkant";
+            topItem.IsCheckable = true;
+            topItem.IsChecked = (_settings.Placement == DockPlacement.Top);
+            topItem.Click += delegate(object s, RoutedEventArgs e) { SetPlacement(DockPlacement.Top); };
+            menu.Items.Add(topItem);
 
             MenuItem leftItem = new MenuItem();
             leftItem.Header = "Plaatsing: Links";
@@ -8950,7 +8990,7 @@ ${seededPinsNativeCSharp}
                 return;
 
             Point cursor = e.GetPosition(_dockItemsPanel);
-            bool horizontal = _settings.Placement == DockPlacement.Bottom;
+            bool horizontal = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             foreach (FrameworkElement btn in _magnifiableButtons)
             {
@@ -9056,7 +9096,7 @@ ${seededPinsNativeCSharp}
         private int ComputeDropIndex(Point dropPoint)
         {
             if (_pinnedButtons.Count == 0) return 0;
-            bool horizontal = _settings.Placement == DockPlacement.Bottom;
+            bool horizontal = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top);
 
             for (int i = 0; i < _pinnedButtons.Count; i++)
             {
@@ -9758,6 +9798,7 @@ ${seededPinsNativeCSharp}
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add("Plaatsing: Onderkant", null, delegate(object s, EventArgs args) { UpdatePlacement(DockPlacement.Bottom); });
+            menu.Items.Add("Plaatsing: Bovenkant", null, delegate(object s, EventArgs args) { UpdatePlacement(DockPlacement.Top); });
             menu.Items.Add("Plaatsing: Links", null, delegate(object s, EventArgs args) { UpdatePlacement(DockPlacement.Left); });
             menu.Items.Add("Plaatsing: Rechts", null, delegate(object s, EventArgs args) { UpdatePlacement(DockPlacement.Right); });
             menu.Items.Add("Donker / Licht thema wisselen", null, delegate(object s, EventArgs args)
@@ -9950,7 +9991,8 @@ public enum DockPlacement
 {
     Bottom,
     Left,
-    Right
+    Right,
+    Top
 }
 
 public sealed record DockItem
@@ -10643,6 +10685,10 @@ public sealed class MonitorService
 
         switch (placement)
         {
+            case DockPlacement.Top:
+                targetX = monitor.WorkLeftPx + (monitor.WorkWidthPx - winWidthPx) / 2;
+                targetY = monitor.WorkTopPx + marginPx;
+                break;
             case DockPlacement.Left:
                 targetX = monitor.WorkLeftPx + marginPx;
                 targetY = monitor.WorkTopPx + (monitor.WorkHeightPx - winHeightPx) / 2;
@@ -10916,6 +10962,7 @@ public partial class App : System.Windows.Application
 
         menu.Items.Add(new WinForms.ToolStripSeparator());
         menu.Items.Add("Plaatsing: Onderkant", null, (_, _) => UpdatePlacement(DockPlacement.Bottom));
+        menu.Items.Add("Plaatsing: Bovenkant", null, (_, _) => UpdatePlacement(DockPlacement.Top));
         menu.Items.Add("Plaatsing: Links", null, (_, _) => UpdatePlacement(DockPlacement.Left));
         menu.Items.Add("Plaatsing: Rechts", null, (_, _) => UpdatePlacement(DockPlacement.Right));
         menu.Items.Add("Donker / Licht thema wisselen", null, (_, _) =>
@@ -11089,7 +11136,7 @@ public partial class MainWindow : Window
 
     private void ApplyThemeAndOrientation()
     {
-        DockItemsPanel.Orientation = _settings.Placement == DockPlacement.Bottom
+        DockItemsPanel.Orientation = (_settings.Placement == DockPlacement.Bottom || _settings.Placement == DockPlacement.Top)
             ? System.Windows.Controls.Orientation.Horizontal
             : System.Windows.Controls.Orientation.Vertical;
 
@@ -11284,7 +11331,7 @@ public partial class MainWindow : Window
     {
         if (!_settings.Magnification || _settings.MagnificationBoost <= 0) return;
 
-        bool isVertical = _settings.Placement != DockPlacement.Bottom;
+        bool isVertical = (_settings.Placement == DockPlacement.Left || _settings.Placement == DockPlacement.Right);
         var pos = e.GetPosition(DockSurface);
         double cursorAxis = isVertical ? pos.Y : pos.X;
         double radius = _settings.IconSize * 2.6;
@@ -11428,7 +11475,7 @@ public partial class MainWindow : Window
 
     private int ComputeDropIndex(System.Windows.Point dropPos)
     {
-        bool isVertical = _settings.Placement != DockPlacement.Bottom;
+        bool isVertical = (_settings.Placement == DockPlacement.Left || _settings.Placement == DockPlacement.Right);
         double coord = isVertical ? dropPos.Y : dropPos.X;
 
         for (int i = 0; i < _renderedButtons.Count; i++)

@@ -85,6 +85,7 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
     }
   };
 
+  const topInset = 40 + (reserveAppBarSpace && dockPlacement === 'Top' ? 88 : 0);
   const bottomInset =
     (showWindowsTaskbar ? 48 : 8) +
     (reserveAppBarSpace && dockPlacement === 'Bottom' ? 92 : 8);
@@ -95,14 +96,14 @@ export const DesktopWindow: React.FC<DesktopWindowProps> = ({
     ? Math.max(320, window.innerWidth - leftInset - rightInset)
     : Math.min(win.width, window.innerWidth - 24);
   const clampedHeight = maximized
-    ? Math.max(260, window.innerHeight - 40 - bottomInset)
+    ? Math.max(260, window.innerHeight - topInset - bottomInset)
     : Math.min(win.height, window.innerHeight - 136);
   const clampedLeft = maximized
     ? leftInset
     : Math.max(12, Math.min(win.x, window.innerWidth - clampedWidth - 12));
   const clampedTop = maximized
-    ? 40
-    : Math.max(40, Math.min(win.y, window.innerHeight - clampedHeight - 96));
+    ? topInset
+    : Math.max(topInset, Math.min(win.y, window.innerHeight - clampedHeight - 96));
 
   return (
     <section

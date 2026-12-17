@@ -1210,7 +1210,7 @@ const TIMER_REFRESH_STATE: usize = 2;
 // Transparante schaduw- en magnificatiemarges rondom de glazen Dock-pil (geen hoekclipping!)
 const SHADOW_PAD_X: f32 = 24.0;
 const SHADOW_PAD_TOP: f32 = 28.0;
-const SHADOW_PAD_BOTTOM: f32 = 22.0;
+const SHADOW_PAD_BOTTOM: f32 = 28.0;
 
 #[derive(Clone)]
 enum SlotKind {
@@ -1637,7 +1637,11 @@ impl DockWindowState {
                 s.rect = rect_f(x, y, x + icon_sz, y + span);
             } else {
                 let x = self.pill_rect_dip.left + cursor;
-                let y = self.pill_rect_dip.top + pad;
+                let y = if self.settings.placement == DockPlacement::Top {
+                    self.pill_rect_dip.top + pad + indicator_band
+                } else {
+                    self.pill_rect_dip.top + pad
+                };
                 s.rect = rect_f(x, y, x + span, y + icon_sz);
             }
             cursor += span + gap;
@@ -1687,14 +1691,22 @@ impl DockWindowState {
 
     unsafe fn apply_animated_window_position(&self) {
         let ease = cubic_ease_out(self.hide_progress);
+        let top_bar_extra = if self.settings.show_top_menu_bar {
+            30.0 * self.dpi_scale()
+        } else {
+            0.0
+        };
         let slide_dist = match self.settings.placement {
             DockPlacement::Bottom => (self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
+            DockPlacement::Top => -(self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + top_bar_extra + 24.0) * ease,
             DockPlacement::Left => -(self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
             DockPlacement::Right => (self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
         };
 
         let (x, y) = match self.settings.placement {
-            DockPlacement::Bottom => (self.win_x_px, self.win_y_px + slide_dist.round() as i32),
+            DockPlacement::Bottom | DockPlacement::Top => {
+                (self.win_x_px, self.win_y_px + slide_dist.round() as i32)
+            }
             DockPlacement::Left | DockPlacement::Right => {
                 (self.win_x_px + slide_dist.round() as i32, self.win_y_px)
             }
@@ -1732,6 +1744,16 @@ impl DockWindowState {
                         pt_cur.x >= b.left
                             && pt_cur.x <= b.left + b.width
                             && pt_cur.y >= b.top + b.height - 6
+                    }
+                    DockPlacement::Top => {
+                        let top_zone = if self.settings.show_top_menu_bar {
+                            (30.0 * self.dpi_scale()).round() as i32 + 8
+                        } else {
+                            8
+                        };
+                        pt_cur.x >= b.left
+                            && pt_cur.x <= b.left + b.width
+                            && pt_cur.y <= b.top + top_zone
                     }
                     DockPlacement::Left => {
                         pt_cur.y >= b.top
@@ -1841,10 +1863,12 @@ impl DockWindowState {
         let cx_dip = (slot.rect.left + slot.rect.right) * 0.5;
         let center_x_px = self.win_x_px + (cx_dip as f64 * dpi).round() as i32;
         let pill_top_px = self.win_y_px + (self.pill_rect_dip.top as f64 * dpi).round() as i32;
+        let pill_bottom_px = self.win_y_px + (self.pill_rect_dip.bottom as f64 * dpi).round() as i32;
         let pill_left_px = self.win_x_px + (self.pill_rect_dip.left as f64 * dpi).round() as i32;
         let pill_right_px = self.win_x_px + (self.pill_rect_dip.right as f64 * dpi).round() as i32;
         let (anchor_x, anchor_y, above) = match self.settings.placement {
             DockPlacement::Bottom => (center_x_px, pill_top_px - 14, true),
+            DockPlacement::Top => (center_x_px, pill_bottom_px + (22.0 * dpi).round() as i32, false),
             DockPlacement::Left => (
                 pill_right_px + 76,
                 self.win_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
@@ -1915,7 +1939,12 @@ impl DockWindowState {
             let cx = (slot.rect.left + slot.rect.right) * 0.5;
             let cy = (slot.rect.top + slot.rect.bottom) * 0.5;
             let lift = if !vertical {
-                (draw_h - base_h) * 0.62
+                let amt = (draw_h - base_h) * 0.62;
+                if self.settings.placement == DockPlacement::Top {
+                    -amt
+                } else {
+                    amt
+                }
             } else {
                 0.0
             };
@@ -2252,6 +2281,8 @@ impl DockWindowState {
             } else {
                 (slot_rect.right + 4.0, (slot_rect.top + slot_rect.bottom) * 0.5)
             }
+        } else if self.settings.placement == DockPlacement::Top {
+            ((slot_rect.left + slot_rect.right) * 0.5, slot_rect.top - 4.5)
         } else {
             ((slot_rect.left + slot_rect.right) * 0.5, slot_rect.bottom + 4.5)
         };
@@ -2486,7 +2517,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         st.pill_rect_dip.left - 4.0,
                         st.pill_rect_dip.top - 14.0,
                         st.pill_rect_dip.right + 4.0,
-                        st.pill_rect_dip.bottom + 4.0,
+                        st.pill_rect_dip.bottom + 14.0,
                     );
                     if rect_contains(interactive, lx, ly) {
                         return LRESULT(1); // HTCLIENT

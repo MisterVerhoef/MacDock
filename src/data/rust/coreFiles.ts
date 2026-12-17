@@ -27,7 +27,9 @@ export function buildRustCoreFiles(settings: DockSettings): RustProjectFile[] {
       ? 'DockPlacement::Left'
       : settings.placement === 'Right'
         ? 'DockPlacement::Right'
-        : 'DockPlacement::Bottom';
+        : settings.placement === 'Top'
+          ? 'DockPlacement::Top'
+          : 'DockPlacement::Bottom';
 
   return [
     {
@@ -269,6 +271,7 @@ pub enum DockPlacement {
     Bottom = 0,
     Left = 1,
     Right = 2,
+    Top = 3,
 }
 
 impl Default for DockPlacement {
@@ -287,13 +290,14 @@ impl<'de> Deserialize<'de> for DockPlacement {
             type Value = DockPlacement;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("0/1/2 or Bottom/Left/Right")
+                formatter.write_str("0/1/2/3 or Bottom/Left/Right/Top")
             }
 
             fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
                 Ok(match v {
                     1 => DockPlacement::Left,
                     2 => DockPlacement::Right,
+                    3 => DockPlacement::Top,
                     _ => DockPlacement::Bottom,
                 })
             }
@@ -307,6 +311,8 @@ impl<'de> Deserialize<'de> for DockPlacement {
                     Ok(DockPlacement::Left)
                 } else if v.eq_ignore_ascii_case("Right") {
                     Ok(DockPlacement::Right)
+                } else if v.eq_ignore_ascii_case("Top") {
+                    Ok(DockPlacement::Top)
                 } else {
                     Ok(DockPlacement::Bottom)
                 }
@@ -705,6 +711,20 @@ mod tests {
             .unwrap()
             .sanitize();
         assert_eq!(parsed.placement, DockPlacement::Right);
+        let sample_top = r#"{
+            "SchemaVersion": 1,
+            "Placement": "Top"
+        }"#;
+        let parsed_top = serde_json::from_str::<DockSettings>(sample_top)
+            .unwrap()
+            .sanitize();
+        assert_eq!(parsed_top.placement, DockPlacement::Top);
+
+        let sample_top_int = r#"{ "Placement": 3 }"#;
+        let parsed_top_int = serde_json::from_str::<DockSettings>(sample_top_int)
+            .unwrap()
+            .sanitize();
+        assert_eq!(parsed_top_int.placement, DockPlacement::Top);
     }
 
     #[test]
@@ -809,6 +829,11 @@ pub fn compute_dock_position_px(
             let y = safe_top + safe_height - dock_height_px - offset;
             (x, y)
         }
+        DockPlacement::Top => {
+            let x = monitor_area.left + (monitor_area.width - dock_width_px) / 2;
+            let y = safe_top + offset;
+            (x, y)
+        }
         DockPlacement::Left => {
             let x = monitor_area.left + offset;
             let min_y = safe_top + offset;
@@ -866,6 +891,10 @@ mod tests {
         assert_eq!(rx, 1920 - 76 - 18);
         assert_eq!(ly, ry);
         assert!(ly >= 30 + 18);
+        let (tx, ty) =
+            compute_dock_position_px(monitor, monitor, 540, 76, DockPlacement::Top, 18, 30);
+        assert_eq!(tx, (1920 - 540) / 2);
+        assert_eq!(ty, 30 + 18);
     }
 
     #[test]

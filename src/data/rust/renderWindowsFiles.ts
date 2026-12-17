@@ -425,23 +425,27 @@ impl SettingsState {
             });
         }
 
-        // Zijbalk onderkant: snelle Dock-positie switcher + acties
+        // Zijbalk onderkant: snelle Dock-positie switcher (2x2: Boven/Onder/Links/Rechts) + acties
         draw_text_line(
             ctx,
             &self.small_fmt,
             "DOCK-POSITIE",
-            rect_f(18.0, 446.0, SIDEBAR_W - 14.0, 464.0),
+            rect_f(18.0, 412.0, SIDEBAR_W - 14.0, 430.0),
             muted,
         );
         let placements = [
+            ("Boven", DockPlacement::Top),
             ("Onder", DockPlacement::Bottom),
             ("Links", DockPlacement::Left),
             ("Rechts", DockPlacement::Right),
         ];
-        let seg_w = (SIDEBAR_W - 28.0 - 8.0) / 3.0;
+        let seg_w = (SIDEBAR_W - 28.0 - 6.0) / 2.0;
         for (i, (lbl, pl)) in placements.iter().enumerate() {
-            let sx = 14.0 + i as f32 * (seg_w + 4.0);
-            let sr = rect_f(sx, 468.0, sx + seg_w, 498.0);
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let sx = 14.0 + col * (seg_w + 6.0);
+            let sy = 434.0 + row * 34.0;
+            let sr = rect_f(sx, sy, sx + seg_w, sy + 28.0);
             let selected = self.settings.placement == *pl;
             self.draw_chip(ctx, sr, lbl, selected, dark, fg, muted);
             self.hits.push(HitItem {
@@ -1398,6 +1402,11 @@ impl MacDockStartMenuWindow {
                     monitor.work_area.left + (monitor.work_area.width - w_px) / 2,
                     (monitor.work_area.top + monitor.work_area.height - h_px - dock_clearance)
                         .max(monitor.work_area.top + margin),
+                ),
+                DockPlacement::Top => (
+                    monitor.work_area.left + (monitor.work_area.width - w_px) / 2,
+                    (monitor.work_area.top + dock_clearance)
+                        .min(monitor.work_area.top + monitor.work_area.height - h_px - margin),
                 ),
                 DockPlacement::Left => (
                     monitor.work_area.left + dock_clearance,
@@ -2478,7 +2487,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 const MENU_PAD_X: f32 = 16.0;
 const MENU_PAD_TOP: f32 = 12.0;
 const MENU_PAD_BOTTOM: f32 = 20.0;
-const CARD_W: f32 = 294.0;
+const CARD_W: f32 = 304.0;
 const CARD_RADIUS: f32 = 14.0;
 const HEADER_H: f32 = 38.0;
 const ROW_H: f32 = 32.0;
@@ -2778,9 +2787,10 @@ impl ContextMenuState {
                     let tray_r = card.right - 10.0;
                     let seg_y0 = y + 21.0;
                     let seg_y1 = y + 49.0;
-                    let seg_w = (tray_r - tray_l - 8.0) / 3.0;
+                    let seg_w = (tray_r - tray_l - 10.0) / 4.0;
                     let placements = [
                         DockPlacement::Bottom,
+                        DockPlacement::Top,
                         DockPlacement::Left,
                         DockPlacement::Right,
                     ];
@@ -3207,9 +3217,10 @@ impl ContextMenuState {
                         );
                     }
 
-                    let seg_w = (tray_rect.right - tray_rect.left - 8.0) / 3.0;
+                    let seg_w = (tray_rect.right - tray_rect.left - 10.0) / 4.0;
                     let options = [
                         ("Onder", DockPlacement::Bottom),
+                        ("Boven", DockPlacement::Top),
                         ("Links", DockPlacement::Left),
                         ("Rechts", DockPlacement::Right),
                     ];

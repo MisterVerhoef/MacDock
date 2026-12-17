@@ -223,7 +223,7 @@ test('parseAndRecoverSettings recovers from malformed JSON and strips invalid/du
     JSON.stringify({
       schemaVersion: 1,
       iconSize: 999,
-      placement: 'Top',
+      placement: 'Center',
       pinnedItems: [
         { id: '1', displayName: 'App A', targetPath: 'C:\\Apps\\a.exe' },
         { id: '2', displayName: 'App A Dup', targetPath: 'c:/apps/A.EXE' },
@@ -288,6 +288,12 @@ test('resolveMonitorPlacement positions cleanly across 3 mixed-DPI monitors and 
   const rightPos = resolveMonitorPlacement(tripleSetup, 'monitor-3', 'Right', 72, 480, 8);
   assert.equal(rightPos.monitorId, 'monitor-3');
   assert.equal(rightPos.xPx, 3840 + 1920 - Math.round(72 * 1.25) - Math.round(8 * 1.25));
+
+  // Top placement centers horizontally near top work area margin
+  const topPos = resolveMonitorPlacement(tripleSetup, 'monitor-1', 'Top', 500, 72, 12);
+  assert.equal(topPos.monitorId, 'monitor-1');
+  assert.equal(topPos.xPx, -2560 + (2560 - 500) / 2);
+  assert.equal(topPos.yPx, 12);
 
   // Unplugged monitor-3 falls back cleanly to primary monitor-2
   const disconnected = resolveMonitorPlacement(

@@ -8,6 +8,7 @@ import {
   PanelBottom,
   PanelLeft,
   PanelRight,
+  PanelTop,
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
@@ -180,11 +181,12 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                 {Math.max(12, settings.edgeOffset)}px marge
               </span>
             </div>
-            <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-slate-900/[0.06] dark:bg-black/35 border border-slate-900/[0.06] dark:border-white/[0.08]">
+            <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-900/[0.06] dark:bg-black/35 border border-slate-900/[0.06] dark:border-white/[0.08]">
               {(
                 [
-                  { id: 'Left', label: 'Links', icon: <PanelLeft className="w-3.5 h-3.5" /> },
+                  { id: 'Top', label: 'Boven', icon: <PanelTop className="w-3.5 h-3.5" /> },
                   { id: 'Bottom', label: 'Onder', icon: <PanelBottom className="w-3.5 h-3.5" /> },
+                  { id: 'Left', label: 'Links', icon: <PanelLeft className="w-3.5 h-3.5" /> },
                   { id: 'Right', label: 'Rechts', icon: <PanelRight className="w-3.5 h-3.5" /> },
                 ] as { id: DockPlacement; label: string; icon: React.ReactNode }[]
               ).map((pos) => {
@@ -747,7 +749,8 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
                     <div className={SEGMENT_TRACK_CLASS}>
                       {(
                         [
-                          { id: 'Bottom', label: 'Onderkant' },
+                          { id: 'Bottom', label: 'Onder' },
+                          { id: 'Top', label: 'Boven' },
                           { id: 'Left', label: 'Links' },
                           { id: 'Right', label: 'Rechts' },
                         ] as { id: DockPlacement; label: string }[]

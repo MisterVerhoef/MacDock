@@ -66,6 +66,11 @@ export const MultiMonitorPreview: React.FC<MultiMonitorPreviewProps> = ({
   };
 
   const dockEdgeClass = (placement: DockPlacement, hidden: boolean): string => {
+    if (placement === 'Top') {
+      return `left-1/2 -translate-x-1/2 top-4 flex-row ${
+        hidden ? '-translate-y-2 opacity-30' : 'translate-y-0 opacity-100'
+      }`;
+    }
     if (placement === 'Left') {
       return `left-1.5 top-1/2 -translate-y-1/2 flex-col ${
         hidden ? '-translate-x-2 opacity-30' : 'translate-x-0 opacity-100'
@@ -124,7 +129,7 @@ export const MultiMonitorPreview: React.FC<MultiMonitorPreviewProps> = ({
             const profile = MONITOR_PROFILES.find((m) => m.id === slot.monitorId);
             if (!profile) return null;
 
-            const isHorizontalDock = settings.placement === 'Bottom';
+            const isHorizontalDock = settings.placement === 'Bottom' || settings.placement === 'Top';
             const miniIconPx = Math.max(
               9,
               Math.min(14, Math.round((settings.iconSize / 52) * 11 * (0.85 + profile.dpiScaleFactor * 0.14))),
@@ -193,7 +198,11 @@ export const MultiMonitorPreview: React.FC<MultiMonitorPreviewProps> = ({
 
                       {/* Mock Open App Window showing AppBar Working Area */}
                       <div
-                        className={`absolute left-2.5 right-2.5 top-5 ${
+                        className={`absolute left-2.5 right-2.5 ${
+                          settings.placement === 'Top' && settings.appBarReserveSpace
+                            ? 'top-9'
+                            : 'top-5'
+                        } ${
                           settings.placement === 'Bottom'
                             ? settings.appBarReserveSpace
                               ? 'bottom-7'
@@ -382,6 +391,7 @@ export const MultiMonitorPreview: React.FC<MultiMonitorPreviewProps> = ({
               {(
                 [
                   { id: 'Bottom', label: 'Onder' },
+                  { id: 'Top', label: 'Boven' },
                   { id: 'Left', label: 'Links' },
                   { id: 'Right', label: 'Rechts' },
                 ] as { id: DockPlacement; label: string }[]

@@ -143,12 +143,15 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
         ? 'Matglas'
         : 'Effen';
 
+  const isHorizontal = settings.placement === 'Bottom' || settings.placement === 'Top';
   const placementLabel =
     settings.placement === 'Bottom'
       ? 'Onderkant'
-      : settings.placement === 'Left'
-        ? 'Links'
-        : 'Rechts';
+      : settings.placement === 'Top'
+        ? 'Bovenkant'
+        : settings.placement === 'Left'
+          ? 'Links'
+          : 'Rechts';
 
   return (
     <div
@@ -208,14 +211,18 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
             ? 'inset-y-0 left-0 items-center pt-5'
             : settings.placement === 'Right'
               ? 'inset-y-0 right-0 items-center pt-5'
-              : 'inset-x-0 bottom-0 justify-center'
+              : settings.placement === 'Top'
+                ? 'inset-x-0 top-6 justify-center'
+                : 'inset-x-0 bottom-0 justify-center'
         }`}
         style={
           settings.placement === 'Left'
             ? { paddingLeft: Math.max(8, scaledEdgePx) }
             : settings.placement === 'Right'
               ? { paddingRight: Math.max(8, scaledEdgePx) }
-              : { paddingBottom: scaledEdgePx }
+              : settings.placement === 'Top'
+                ? { paddingTop: Math.max(4, Math.round(scaledEdgePx * 0.5)) }
+                : { paddingBottom: scaledEdgePx }
         }
       >
         <div
@@ -226,14 +233,14 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
           data-placement={settings.placement}
           style={{
             ...surfaceStyle,
-            paddingLeft: settings.placement === 'Bottom' ? scaledPadX : Math.max(5, scaledPadY),
-            paddingRight: settings.placement === 'Bottom' ? scaledPadX : Math.max(5, scaledPadY),
-            paddingTop: settings.placement === 'Bottom' ? scaledPadY : Math.max(6, scaledPadY),
-            paddingBottom: settings.placement === 'Bottom' ? scaledPadY : Math.max(6, scaledPadY),
-            gap: settings.placement === 'Bottom' ? scaledGapPx : Math.max(2, Math.round(scaledGapPx * 0.65)),
+            paddingLeft: isHorizontal ? scaledPadX : Math.max(5, scaledPadY),
+            paddingRight: isHorizontal ? scaledPadX : Math.max(5, scaledPadY),
+            paddingTop: isHorizontal ? scaledPadY : Math.max(6, scaledPadY),
+            paddingBottom: isHorizontal ? scaledPadY : Math.max(6, scaledPadY),
+            gap: isHorizontal ? scaledGapPx : Math.max(2, Math.round(scaledGapPx * 0.65)),
           }}
           className={`relative pointer-events-auto flex items-center transition-all duration-150 ${
-            settings.placement === 'Bottom' ? 'flex-row' : 'flex-col'
+            isHorizontal ? 'flex-row' : 'flex-col'
           }`}
         >
           {/* Liquid Glass optical specular & chromatic dispersion rim */}
@@ -262,18 +269,20 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
             </div>
           )}
 
-          {(settings.placement === 'Bottom' ? PREVIEW_APPS : PREVIEW_APPS.slice(0, 4)).map((app) => {
+          {(isHorizontal ? PREVIEW_APPS : PREVIEW_APPS.slice(0, 4)).map((app) => {
             const verticalIconPx = Math.max(16, Math.min(20, Math.round(scaledIconPx * 0.56)));
-            const iconDrawPx = settings.placement === 'Bottom' ? scaledIconPx : verticalIconPx;
+            const iconDrawPx = isHorizontal ? scaledIconPx : verticalIconPx;
             return (
               <div
                 key={app.id}
                 className={`relative z-10 flex items-center group transition-transform duration-150 ${
                   settings.placement === 'Bottom'
                     ? 'flex-col hover:-translate-y-1'
-                    : settings.placement === 'Left'
-                      ? 'flex-row hover:translate-x-0.5'
-                      : 'flex-row-reverse hover:-translate-x-0.5'
+                    : settings.placement === 'Top'
+                      ? 'flex-col-reverse hover:translate-y-1'
+                      : settings.placement === 'Left'
+                        ? 'flex-row hover:translate-x-0.5'
+                        : 'flex-row-reverse hover:-translate-x-0.5'
                 }`}
               >
                 <div
@@ -300,9 +309,11 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
                     className={`flex items-center justify-center ${
                       settings.placement === 'Bottom'
                         ? 'mt-1 h-1.5'
-                        : settings.placement === 'Left'
-                          ? 'mr-1 -order-1 w-1.5'
-                          : 'ml-1 -order-1 w-1.5'
+                        : settings.placement === 'Top'
+                          ? 'mb-1 h-1.5'
+                          : settings.placement === 'Left'
+                            ? 'mr-1 -order-1 w-1.5'
+                            : 'ml-1 -order-1 w-1.5'
                     }`}
                   >
                     <span
@@ -312,7 +323,7 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
                       }`}
                       style={{
                         width:
-                          settings.placement === 'Bottom'
+                          isHorizontal
                             ? settings.indicatorStyle === 'pill'
                               ? 12
                               : settings.indicatorStyle === 'glow'
@@ -322,7 +333,7 @@ export const LiveDockPreviewStage: React.FC<LiveDockPreviewStageProps> = ({
                               ? 2.5
                               : 3.5,
                         height:
-                          settings.placement === 'Bottom'
+                          isHorizontal
                             ? settings.indicatorStyle === 'pill'
                               ? 2.5
                               : 4

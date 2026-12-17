@@ -290,10 +290,10 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   };
 
   // Positioning classes & dynamic macOS floating edgeOffset
-  const containerPositionClass =
-    settings.placement === 'Bottom'
-      ? 'left-1/2 -translate-x-1/2'
-      : '-translate-y-1/2';
+  const isHorizontal = settings.placement === 'Bottom' || settings.placement === 'Top';
+  const containerPositionClass = isHorizontal
+    ? 'left-1/2 -translate-x-1/2'
+    : '-translate-y-1/2';
 
   const topSafeInsetPx = 28;
   const bottomSafeInsetPx = settings.showWindowsTaskbar ? 52 : 0;
@@ -302,15 +302,17 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   const containerEdgeStyle: React.CSSProperties =
     settings.placement === 'Bottom'
       ? { bottom: `${bottomSafeInsetPx + settings.edgeOffset}px` }
-      : settings.placement === 'Left'
-        ? {
-            left: `${settings.edgeOffset}px`,
-            top: `calc(50% + ${verticalCenterOffsetPx}px)`,
-          }
-        : {
-            right: `${settings.edgeOffset}px`,
-            top: `calc(50% + ${verticalCenterOffsetPx}px)`,
-          };
+      : settings.placement === 'Top'
+        ? { top: `${topSafeInsetPx + settings.edgeOffset}px` }
+        : settings.placement === 'Left'
+          ? {
+              left: `${settings.edgeOffset}px`,
+              top: `calc(50% + ${verticalCenterOffsetPx}px)`,
+            }
+          : {
+              right: `${settings.edgeOffset}px`,
+              top: `calc(50% + ${verticalCenterOffsetPx}px)`,
+            };
 
   const autoHideTransition = resolveAutoHideTransition(
     settings.autoHideDurationMs,
@@ -320,9 +322,11 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
   const autoHideTransformClass = !revealed
     ? settings.placement === 'Bottom'
       ? 'translate-y-[120%] scale-[0.96] opacity-0 pointer-events-none'
-      : settings.placement === 'Left'
-        ? '-translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
-        : 'translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
+      : settings.placement === 'Top'
+        ? '-translate-y-[140%] scale-[0.96] opacity-0 pointer-events-none'
+        : settings.placement === 'Left'
+          ? '-translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
+          : 'translate-x-[120%] scale-[0.96] opacity-0 pointer-events-none'
     : 'scale-100 opacity-100';
 
   const isLiquidGlass = settings.glassMaterial === 'liquid-glass';
@@ -460,9 +464,11 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
           className={
             settings.placement === 'Bottom'
               ? `fixed left-1/4 right-1/4 ${settings.showWindowsTaskbar ? 'bottom-11' : 'bottom-0'} h-3 z-40`
-              : settings.placement === 'Left'
-                ? 'fixed top-1/4 bottom-1/4 left-0 w-3 z-40'
-                : 'fixed top-1/4 bottom-1/4 right-0 w-3 z-40'
+              : settings.placement === 'Top'
+                ? 'fixed left-1/4 right-1/4 top-7 h-3 z-40'
+                : settings.placement === 'Left'
+                  ? 'fixed top-1/4 bottom-1/4 left-0 w-3 z-40'
+                  : 'fixed top-1/4 bottom-1/4 right-0 w-3 z-40'
           }
         />
       )}
@@ -531,7 +537,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                   ? settings.placement === 'Left'
                     ? 'left-full ml-3 top-1/2 -translate-y-1/2'
                     : 'right-full mr-3 top-1/2 -translate-y-1/2'
-                  : '-top-10 left-1/2 -translate-x-1/2'
+                  : settings.placement === 'Top'
+                    ? '-bottom-10 left-1/2 -translate-x-1/2'
+                    : '-top-10 left-1/2 -translate-x-1/2'
               }`}
             >
               Laat los om vast te zetten in MacDock
@@ -558,7 +566,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                 ? settings.placement === 'Left'
                   ? `translateX(${liftOffset.toFixed(1)}px) scale(${scale})`
                   : `translateX(${(-liftOffset).toFixed(1)}px) scale(${scale})`
-                : `translateY(${(-liftOffset).toFixed(1)}px) scale(${scale})`;
+                : settings.placement === 'Top'
+                  ? `translateY(${liftOffset.toFixed(1)}px) scale(${scale})`
+                  : `translateY(${(-liftOffset).toFixed(1)}px) scale(${scale})`;
 
               return (
                 <React.Fragment key={item.id}>
@@ -581,7 +591,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                             ? settings.placement === 'Left'
                               ? 'left-full ml-3 top-1/2 -translate-y-1/2'
                               : 'right-full mr-3 top-1/2 -translate-y-1/2'
-                            : '-top-9 left-1/2 -translate-x-1/2'
+                            : settings.placement === 'Top'
+                              ? '-bottom-9 left-1/2 -translate-x-1/2'
+                              : '-top-9 left-1/2 -translate-x-1/2'
                         }`}
                       >
                         {item.displayName}
@@ -693,7 +705,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                     ? settings.placement === 'Left'
                       ? `translateX(${liftOffset.toFixed(1)}px) scale(${scale})`
                       : `translateX(${(-liftOffset).toFixed(1)}px) scale(${scale})`
-                    : `translateY(${(-liftOffset).toFixed(1)}px) scale(${scale})`;
+                    : settings.placement === 'Top'
+                  ? `translateY(${liftOffset.toFixed(1)}px) scale(${scale})`
+                  : `translateY(${(-liftOffset).toFixed(1)}px) scale(${scale})`;
 
                   return (
                     <div key={win.id} className="relative flex flex-col items-center justify-center">
@@ -705,6 +719,8 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                               ? settings.placement === 'Left'
                                 ? 'left-full ml-3 top-1/2 -translate-y-1/2'
                                 : 'right-full mr-3 top-1/2 -translate-y-1/2'
+                              : settings.placement === 'Top'
+                              ? '-bottom-9 left-1/2 -translate-x-1/2'
                               : '-top-9 left-1/2 -translate-x-1/2'
                           }`}
                         >
@@ -776,7 +792,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                       ? settings.placement === 'Left'
                         ? 'left-full ml-3 top-1/2 -translate-y-1/2'
                         : 'right-full mr-3 top-1/2 -translate-y-1/2'
-                      : '-top-9 left-1/2 -translate-x-1/2'
+                      : settings.placement === 'Top'
+                              ? '-bottom-9 left-1/2 -translate-x-1/2'
+                              : '-top-9 left-1/2 -translate-x-1/2'
                   }`}
                 >
                   MacDock-instellingen
@@ -816,7 +834,9 @@ export const FloatingDock: React.FC<FloatingDockProps> = ({
                       ? settings.placement === 'Left'
                         ? 'left-full ml-3 top-1/2 -translate-y-1/2'
                         : 'right-full mr-3 top-1/2 -translate-y-1/2'
-                      : '-top-9 left-1/2 -translate-x-1/2'
+                      : settings.placement === 'Top'
+                              ? '-bottom-9 left-1/2 -translate-x-1/2'
+                              : '-top-9 left-1/2 -translate-x-1/2'
                   }`}
                 >
                   {isTrashHover ? 'Laat los om los te maken (bestand blijft behouden)' : 'Losmaken uit Dock'}

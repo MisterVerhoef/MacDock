@@ -1,6 +1,6 @@
 export type DockItemKind = 'Win32Exe' | 'Shortcut' | 'PackagedApp';
 
-export type DockPlacement = 'Bottom' | 'Left' | 'Right';
+export type DockPlacement = 'Bottom' | 'Top' | 'Left' | 'Right';
 
 export type ThemePreference = 'dark' | 'light' | 'system';
 
