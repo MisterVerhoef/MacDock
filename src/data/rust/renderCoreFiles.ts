@@ -2372,7 +2372,7 @@ impl DockWindowState {
                     }
                     SlotKind::RecycleBin => {
                         header_title = "Prullenbak".to_string();
-                        header_badge = if self.recycle_bin.is_empty {
+                        header_badge = if !self.recycle_bin.has_items {
                             "Leeg".to_string()
                         } else {
                             format!("{} items", self.recycle_bin.item_count)
