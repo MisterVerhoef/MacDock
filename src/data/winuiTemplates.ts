@@ -7383,7 +7383,7 @@ ${seededPinsNativeCSharp}
                         AppCandidate capturedApp = app;
                         matchedApps.Add(new KeyValuePair<int, SpotlightEntry>(score, new SpotlightEntry
                         {
-                            KindBadge = capturedApp.IsSystemApp ? "SYSTEEM APP" : "APP",
+                            KindBadge = InstalledAppScanner.IsSystemApp(capturedApp) ? "SYSTEEM APP" : "APP",
                             BadgeColor = Color.FromRgb(129, 140, 248),
                             Title = capturedApp.DisplayName,
                             Subtitle = capturedApp.SourceLabel,
@@ -7463,7 +7463,7 @@ ${seededPinsNativeCSharp}
                 ImageSource iconImg = null;
                 if (!string.IsNullOrWhiteSpace(entry.IconPath))
                 {
-                    try { iconImg = _iconExtractor.ExtractIcon(entry.IconPath); } catch { }
+                    try { iconImg = _iconExtractor.GetIconForFile(entry.IconPath); } catch { }
                 }
                 if (iconImg != null)
                 {
@@ -9219,7 +9219,7 @@ ${seededPinsNativeCSharp}
                         else if (_onOpenWindowsSearch != null) _onOpenWindowsSearch();
                         else ShellInputHelper.OpenWindowsSearch();
                     });
-                ContextMenu searchCtx = new ContextMenu();
+                ContextMenu searchCtx = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
                 MenuItem openSpotlightItem = new MenuItem();
                 openSpotlightItem.Header = "MacDock Spotlight openen (Alt+Space)";
                 openSpotlightItem.Click += delegate

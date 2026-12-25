@@ -3354,12 +3354,12 @@ unsafe extern "system" fn spotlight_wnd_proc(
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
     browse_and_pin_app, current_settings, exit_macdock_cleanly, on_context_menu_closed,
-    open_app_picker_window, open_settings_window, pin_app_path, update_settings,
-    WM_APP_SETTINGS_CHANGED,
+    open_app_picker_window, open_settings_window, pin_app_path, toggle_spotlight_window,
+    update_settings, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::enumerate_monitors;
-use crate::win32::shell_launch::launch_target;
+use crate::win32::shell_launch::{launch_target, open_windows_search};
 use crate::win32::system_services::empty_recycle_bin;
 use crate::win32::taskbar::restore_all_taskbars_safe;
 use windows::core::{w, Result};
@@ -3400,6 +3400,8 @@ const INNER_PAD_Y: f32 = 7.0;
 
 #[derive(Clone)]
 pub enum ContextMenuAction {
+    OpenSpotlight,
+    OpenWindowsSearch,
     OpenSettings,
     OpenAppPicker,
     BrowseApp,
@@ -3416,6 +3418,7 @@ pub enum ContextMenuAction {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum MenuIconKind {
+    Search,
     Settings,
     AddApp,
     Browse,
@@ -4332,6 +4335,25 @@ unsafe fn draw_menu_icon(
             ctx.DrawLine(pt(cx - 1.5, cy - 1.0), pt(cx - 1.5, cy + 3.0), &brush, 1.1, None);
             ctx.DrawLine(pt(cx + 1.5, cy - 1.0), pt(cx + 1.5, cy + 3.0), &brush, 1.1, None);
         }
+        MenuIconKind::Search => {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx - 1.2, cy - 1.2),
+                    radiusX: 3.8,
+                    radiusY: 3.8,
+                },
+                &brush,
+                1.5,
+                None,
+            );
+            ctx.DrawLine(
+                pt(cx + 1.6, cy + 1.6),
+                pt(cx + 4.8, cy + 4.8),
+                &brush,
+                1.6,
+                None,
+            );
+        }
         MenuIconKind::Theme => {
             ctx.DrawEllipse(
                 &D2D1_ELLIPSE {
@@ -4357,6 +4379,8 @@ unsafe fn draw_menu_icon(
 
 fn execute_context_menu_action(action: ContextMenuAction, owner_hwnd: HWND) {
     match action {
+        ContextMenuAction::OpenSpotlight => toggle_spotlight_window(None),
+        ContextMenuAction::OpenWindowsSearch => open_windows_search(),
         ContextMenuAction::OpenSettings => open_settings_window(),
         ContextMenuAction::OpenAppPicker => open_app_picker_window(),
         ContextMenuAction::BrowseApp => browse_and_pin_app(owner_hwnd),

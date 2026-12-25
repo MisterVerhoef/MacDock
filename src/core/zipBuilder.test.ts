@@ -244,6 +244,12 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
     'MacDockNative.cs must include v0.3.0 assembly metadata, shared single-instance mutex, and Alt+Space MacDockSpotlightWindow with inline calculator',
   );
   assert.equal(
+    nativeCs.content.includes('_iconExtractor.ExtractIcon(') ||
+      nativeCs.content.includes('capturedApp.IsSystemApp'),
+    false,
+    'MacDockNative.cs must use _iconExtractor.GetIconForFile(...) and InstalledAppScanner.IsSystemApp(capturedApp)',
+  );
+  assert.equal(
     nativeCs.content.includes('AddSelectedDockItems(new List<AppCandidate>'),
     false,
     'PinAppCandidateFromStartMenu must convert AppCandidate to DockItem before calling AddSelectedDockItems',
