@@ -225,8 +225,23 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
       nativeCs.content.includes('UseMacDockStartMenu') &&
       nativeCs.content.includes('DuckDockForWindowsShellOverlays') &&
       nativeCs.content.includes('Eigen MacDock-startmenu') &&
-      nativeCs.content.includes('Dock wegduiken bij Windows-menu'),
-    'MacDockNative.cs must include floating MacDockStartMenuWindow with Favorieten/Geïnstalleerd/Systeem tabs and automatic shell-overlay ducking',
+      nativeCs.content.includes('Dock wegduiken bij Windows-menu') &&
+      nativeCs.content.includes('HibernateComputer') &&
+      nativeCs.content.includes('SetSuspendState') &&
+      nativeCs.content.includes('"Sluimerstand"'),
+    'MacDockNative.cs must include floating MacDockStartMenuWindow with Favorieten/Geïnstalleerd/Systeem tabs, Sluimerstand power option, and automatic shell-overlay ducking',
+  );
+  assert.ok(
+    nativeCs.content.includes('AssemblyVersion("0.3.0.0")') &&
+      nativeCs.content.includes('AssemblyInformationalVersion("0.3.0")') &&
+      nativeCs.content.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
+      nativeCs.content.includes('MacDock_ActivateExistingInstance_v1') &&
+      nativeCs.content.includes('HOTKEY_ID_SPOTLIGHT') &&
+      nativeCs.content.includes('class SpotlightCalculator') &&
+      nativeCs.content.includes('class MacDockSpotlightWindow') &&
+      nativeCs.content.includes('PositionSpotlightOnMonitor') &&
+      nativeCs.content.includes('ToggleSpotlight'),
+    'MacDockNative.cs must include v0.3.0 assembly metadata, shared single-instance mutex, and Alt+Space MacDockSpotlightWindow with inline calculator',
   );
   assert.equal(
     nativeCs.content.includes('AddSelectedDockItems(new List<AppCandidate>'),
@@ -368,6 +383,28 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       d2dContextMenu.includes('draw_fresnel_light_beam'),
     'd2d_dock.rs and d2d_context_menu.rs must include Acrylic Liquid Glass, icon extraction, drag-and-drop, Start Menu, App Picker, Settings button, and styled Tahoe Liquid Glass context menu',
   );
+  const shellLaunchRs = rustFiles.find((f) => f.path === 'src/win32/shell_launch.rs')!.content;
+  const mainRs = rustFiles.find((f) => f.path === 'src/main.rs')!.content;
+  const dockEngineRs = rustFiles.find((f) => f.path === 'src/dock_engine.rs')!.content;
+  const systemServicesRs = rustFiles.find((f) => f.path === 'src/win32/system_services.rs')!.content;
+  const manifestXml = rustFiles.find((f) => f.path === 'assets/app.manifest')!.content;
+  assert.ok(
+    cargoToml.includes('version = "0.3.0"') &&
+      cargoToml.includes('Win32_System_DataExchange') &&
+      cargoToml.includes('Win32_System_Memory') &&
+      manifestXml.includes('version="0.3.0.0"') &&
+      mainRs.includes('pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");') &&
+      mainRs.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
+      mainRs.includes('MacDock_ActivateExistingInstance_v1') &&
+      dockEngineRs.includes('evaluate_spotlight_expression') &&
+      dockEngineRs.includes('score_spotlight_match') &&
+      systemServicesRs.includes('enumerate_all_open_windows') &&
+      shellLaunchRs.includes('copy_text_to_clipboard') &&
+      d2dDock.includes('HOTKEY_SPOTLIGHT') &&
+      d2dDock.includes('toggle_spotlight_window') &&
+      d2dPopovers.includes('MacDockSpotlightWindow'),
+    'Rust project must include v0.3.0 metadata, shared single-instance mutex, Alt+Space MacDockSpotlightWindow, inline calculator, and multi-window switcher',
+  );
   assert.ok(
     d2dSettings.includes('TahoeSettingsWindow') &&
       d2dSettings.includes('Stijl & Glas') &&
@@ -378,9 +415,13 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
       d2dSettings.includes('draw_slider_bar') &&
       d2dSettings.includes('draw_toggle_switch') &&
       d2dPopovers.includes('MacDockStartMenuWindow') &&
+      d2dPopovers.includes('open_power_menu') &&
+      d2dPopovers.includes('Sluimerstand') &&
+      shellLaunchRs.includes('hibernate_computer') &&
+      shellLaunchRs.includes('SetSuspendState') &&
       d2dPopovers.includes('AppPickerWindow') &&
       d2dPopovers.includes('DockTooltipWindow'),
-    'Rust project must include full Tahoe Settings Window, floating Start Menu, App Picker modal, and Dock Tooltip pill',
+    'Rust project must include full Tahoe Settings Window, floating Start Menu with Sluimerstand power menu, App Picker modal, and Dock Tooltip pill',
   );
 
   const rustAppbar = rustFiles.find((f) => f.path === 'src/win32/appbar.rs')!.content;

@@ -7,8 +7,6 @@ export function buildRustRenderCoreFiles(): RustProjectFile[] {
       language: 'rust',
       summary: 'GPU Direct2D + DirectComposition render-modules (Liquid Glass, Dock, TopBar, Tahoe Instellingen en popovers)',
       content: `#[cfg(windows)]
-pub mod d2d_context_menu;
-#[cfg(windows)]
 pub mod d2d_dock;
 #[cfg(windows)]
 pub mod d2d_popovers;
@@ -1156,16 +1154,15 @@ pub unsafe fn draw_mini_dock_preview(
       language: 'rust',
       summary: 'Direct2D + DirectComposition macOS Tahoe Liquid Glass Dock (subpixel antialiased hoeken, zachte slagschaduw, chromatisch Fresnel-prisma, echte omhoog-poppende hover-magnificatie, drag-and-drop, Startmenu, App-kiezer & Instellingen)',
       content: `use crate::dock_engine::{calculate_magnification_scale, compute_dock_position_px, cubic_ease_out};
-use crate::render::d2d_context_menu::{ContextMenuAction, ContextMenuEntry, MenuIconKind};
 use crate::render::glass::{
     draw_gradient_tile, draw_liquid_glass_panel, draw_text_line, make_text_format, pt,
     rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
 };
 use crate::settings::{resolve_indicator_rgb, resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    current_settings, exit_macdock_cleanly, hide_dock_tooltip, is_context_menu_open,
-    open_app_picker_window, open_context_menu, open_settings_window, pin_app_path,
-    show_dock_tooltip, toggle_start_menu_window, update_settings, WM_APP_SETTINGS_CHANGED,
+    browse_and_pin_app, current_settings, exit_macdock_cleanly, hide_dock_tooltip,
+    open_app_picker_window, open_settings_window, pin_app_path, show_dock_tooltip,
+    toggle_spotlight_window, toggle_start_menu_window, update_settings, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
@@ -1174,12 +1171,13 @@ use crate::win32::shell_launch::{
 };
 use crate::win32::shell_overlay::is_windows_shell_overlay_active;
 use crate::win32::system_services::{
-    enumerate_running_windows, focus_window, query_recycle_bin, RecycleBinStatus, RunningWindowInfo,
+    empty_recycle_bin, enumerate_running_windows, focus_window, query_recycle_bin,
+    RecycleBinStatus, RunningWindowInfo,
 };
 use crate::win32::taskbar::restore_all_taskbars_safe;
 use std::collections::HashMap;
 use std::path::Path;
-use windows::core::{w, Result};
+use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -1189,28 +1187,46 @@ use windows::Win32::Graphics::DirectWrite::{IDWriteTextFormat, DWRITE_TEXT_ALIGN
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_CONTROL, MOD_SHIFT, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
+    MOD_SHIFT, TME_LEAVE, TRACKMOUSEEVENT, VK_SPACE,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    LoadCursorW, RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, LoadCursorW, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, MF_SEPARATOR,
+    MF_STRING, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_DESTROY, WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 const HOTKEY_RESTORE_TASKBAR: i32 = 1001;
 const HOTKEY_QUIT_MACDOCK: i32 = 1002;
+const HOTKEY_SPOTLIGHT: i32 = 1003;
 const TIMER_TICK: usize = 1;
 const TIMER_REFRESH_STATE: usize = 2;
 
 // Transparante schaduw- en magnificatiemarges rondom de glazen Dock-pil (geen hoekclipping!)
 const SHADOW_PAD_X: f32 = 24.0;
 const SHADOW_PAD_TOP: f32 = 28.0;
-const SHADOW_PAD_BOTTOM: f32 = 28.0;
+const SHADOW_PAD_BOTTOM: f32 = 22.0;
+
+const CMD_OPEN_SETTINGS: usize = 1;
+const CMD_ADD_APP_PICKER: usize = 2;
+const CMD_BROWSE_APP: usize = 3;
+const CMD_MOVE_BOTTOM: usize = 4;
+const CMD_MOVE_LEFT: usize = 5;
+const CMD_MOVE_RIGHT: usize = 6;
+const CMD_RESTORE_TASKBAR: usize = 7;
+const CMD_EXIT_MACDOCK: usize = 8;
+const CMD_UNPIN_ITEM: usize = 10;
+const CMD_PIN_RUNNING: usize = 11;
+const CMD_EMPTY_TRASH: usize = 12;
+const CMD_OPEN_TRASH: usize = 13;
+const CMD_OPEN_SPOTLIGHT: usize = 14;
+const CMD_OPEN_WIN_SEARCH: usize = 15;
 
 #[derive(Clone)]
 enum SlotKind {
@@ -1268,6 +1284,7 @@ struct DockWindowState {
     width_px: i32,
     height_px: i32,
     frame_counter: u32,
+    activate_existing_msg: u32,
 }
 
 pub struct D2dDockWindow {
@@ -1342,6 +1359,7 @@ impl D2dDockWindow {
                 width_px: init_w,
                 height_px: init_h,
                 frame_counter: 0,
+                activate_existing_msg: RegisterWindowMessageW(w!("MacDock_ActivateExistingInstance_v1")),
             });
 
             state.apply_backdrop();
@@ -1355,14 +1373,20 @@ impl D2dDockWindow {
             let _ = RegisterHotKey(
                 hwnd,
                 HOTKEY_RESTORE_TASKBAR,
-                MOD_CONTROL | MOD_SHIFT,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
                 'R' as u32,
             );
             let _ = RegisterHotKey(
                 hwnd,
                 HOTKEY_QUIT_MACDOCK,
-                MOD_CONTROL | MOD_SHIFT,
+                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
                 'Q' as u32,
+            );
+            let _ = RegisterHotKey(
+                hwnd,
+                HOTKEY_SPOTLIGHT,
+                MOD_ALT | MOD_NOREPEAT,
+                VK_SPACE.0 as u32,
             );
 
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1384,6 +1408,7 @@ impl Drop for D2dDockWindow {
             if !self.hwnd.0.is_null() {
                 let _ = UnregisterHotKey(self.hwnd, HOTKEY_RESTORE_TASKBAR);
                 let _ = UnregisterHotKey(self.hwnd, HOTKEY_QUIT_MACDOCK);
+                let _ = UnregisterHotKey(self.hwnd, HOTKEY_SPOTLIGHT);
                 let _ = DestroyWindow(self.hwnd);
             }
         }
@@ -1454,7 +1479,7 @@ impl DockWindowState {
             });
             slots.push(DockSlot {
                 kind: SlotKind::Search,
-                label: "Zoeken (Win+S)".to_string(),
+                label: "Spotlight (Alt+Space)".to_string(),
                 icon_key: None,
                 rect: rect_f(0.0, 0.0, 0.0, 0.0),
                 scale: 1.0,
@@ -1637,11 +1662,7 @@ impl DockWindowState {
                 s.rect = rect_f(x, y, x + icon_sz, y + span);
             } else {
                 let x = self.pill_rect_dip.left + cursor;
-                let y = if self.settings.placement == DockPlacement::Top {
-                    self.pill_rect_dip.top + pad + indicator_band
-                } else {
-                    self.pill_rect_dip.top + pad
-                };
+                let y = self.pill_rect_dip.top + pad;
                 s.rect = rect_f(x, y, x + span, y + icon_sz);
             }
             cursor += span + gap;
@@ -1691,22 +1712,14 @@ impl DockWindowState {
 
     unsafe fn apply_animated_window_position(&self) {
         let ease = cubic_ease_out(self.hide_progress);
-        let top_bar_extra = if self.settings.show_top_menu_bar {
-            30.0 * self.dpi_scale()
-        } else {
-            0.0
-        };
         let slide_dist = match self.settings.placement {
             DockPlacement::Bottom => (self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
-            DockPlacement::Top => -(self.height_px as f64 + self.settings.edge_offset * self.dpi_scale() + top_bar_extra + 24.0) * ease,
             DockPlacement::Left => -(self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
             DockPlacement::Right => (self.width_px as f64 + self.settings.edge_offset * self.dpi_scale() + 16.0) * ease,
         };
 
         let (x, y) = match self.settings.placement {
-            DockPlacement::Bottom | DockPlacement::Top => {
-                (self.win_x_px, self.win_y_px + slide_dist.round() as i32)
-            }
+            DockPlacement::Bottom => (self.win_x_px, self.win_y_px + slide_dist.round() as i32),
             DockPlacement::Left | DockPlacement::Right => {
                 (self.win_x_px + slide_dist.round() as i32, self.win_y_px)
             }
@@ -1745,16 +1758,6 @@ impl DockWindowState {
                             && pt_cur.x <= b.left + b.width
                             && pt_cur.y >= b.top + b.height - 6
                     }
-                    DockPlacement::Top => {
-                        let top_zone = if self.settings.show_top_menu_bar {
-                            (30.0 * self.dpi_scale()).round() as i32 + 8
-                        } else {
-                            8
-                        };
-                        pt_cur.x >= b.left
-                            && pt_cur.x <= b.left + b.width
-                            && pt_cur.y <= b.top + top_zone
-                    }
                     DockPlacement::Left => {
                         pt_cur.y >= b.top
                             && pt_cur.y <= b.top + b.height
@@ -1775,7 +1778,7 @@ impl DockWindowState {
                     && pt_cur.x <= pill_r + 10
                     && pt_cur.y >= pill_t - 16
                     && pt_cur.y <= pill_b + 10;
-                should_hide = !near_edge && !inside_dock && self.hover_pos.is_none() && !is_context_menu_open();
+                should_hide = !near_edge && !inside_dock && self.hover_pos.is_none();
             }
         }
         self.target_hidden = should_hide;
@@ -1863,12 +1866,10 @@ impl DockWindowState {
         let cx_dip = (slot.rect.left + slot.rect.right) * 0.5;
         let center_x_px = self.win_x_px + (cx_dip as f64 * dpi).round() as i32;
         let pill_top_px = self.win_y_px + (self.pill_rect_dip.top as f64 * dpi).round() as i32;
-        let pill_bottom_px = self.win_y_px + (self.pill_rect_dip.bottom as f64 * dpi).round() as i32;
         let pill_left_px = self.win_x_px + (self.pill_rect_dip.left as f64 * dpi).round() as i32;
         let pill_right_px = self.win_x_px + (self.pill_rect_dip.right as f64 * dpi).round() as i32;
         let (anchor_x, anchor_y, above) = match self.settings.placement {
             DockPlacement::Bottom => (center_x_px, pill_top_px - 14, true),
-            DockPlacement::Top => (center_x_px, pill_bottom_px + (22.0 * dpi).round() as i32, false),
             DockPlacement::Left => (
                 pill_right_px + 76,
                 self.win_y_px + (((slot.rect.top + slot.rect.bottom) * 0.5) as f64 * dpi).round() as i32,
@@ -1939,12 +1940,7 @@ impl DockWindowState {
             let cx = (slot.rect.left + slot.rect.right) * 0.5;
             let cy = (slot.rect.top + slot.rect.bottom) * 0.5;
             let lift = if !vertical {
-                let amt = (draw_h - base_h) * 0.62;
-                if self.settings.placement == DockPlacement::Top {
-                    -amt
-                } else {
-                    amt
-                }
+                (draw_h - base_h) * 0.62
             } else {
                 0.0
             };
@@ -2281,8 +2277,6 @@ impl DockWindowState {
             } else {
                 (slot_rect.right + 4.0, (slot_rect.top + slot_rect.bottom) * 0.5)
             }
-        } else if self.settings.placement == DockPlacement::Top {
-            ((slot_rect.left + slot_rect.right) * 0.5, slot_rect.top - 4.5)
         } else {
             ((slot_rect.left + slot_rect.right) * 0.5, slot_rect.bottom + 4.5)
         };
@@ -2342,7 +2336,7 @@ impl DockWindowState {
                     open_windows_start();
                 }
             }
-            SlotKind::Search => open_windows_search(),
+            SlotKind::Search => toggle_spotlight_window(Some(&self.monitor)),
             SlotKind::Pinned {
                 target,
                 arguments,
@@ -2366,131 +2360,160 @@ impl DockWindowState {
 
     unsafe fn show_context_menu(&mut self, slot_idx: Option<usize>) {
         hide_dock_tooltip();
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
 
-        let mut header_title = "MacDock".to_string();
-        let mut header_badge = "Dock-menu".to_string();
-        let mut entries: Vec<ContextMenuEntry> = Vec::new();
+        let mut pinned_to_remove: Option<usize> = None;
+        let mut running_to_pin: Option<(String, String)> = None;
+        let mut is_trash = false;
 
         if let Some(idx) = slot_idx {
             if let Some(slot) = self.slots.get(idx) {
                 match &slot.kind {
-                    SlotKind::Pinned { index, name, .. } => {
-                        header_title = name.clone();
-                        header_badge = "Vastgezet".to_string();
-                        entries.push(ContextMenuEntry::Item {
-                            label: "Verwijderen van Dock".to_string(),
-                            shortcut: None,
-                            icon: MenuIconKind::Unpin,
-                            destructive: true,
-                            action: ContextMenuAction::UnpinItem(*index),
-                        });
-                        entries.push(ContextMenuEntry::Separator);
+                    SlotKind::Pinned { index, .. } => {
+                        pinned_to_remove = Some(*index);
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_UNPIN_ITEM,
+                            w!("Verwijderen van Dock"),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                     }
                     SlotKind::Running { name, exe_path, .. } => {
-                        header_title = name.clone();
-                        header_badge = "Actief".to_string();
-                        entries.push(ContextMenuEntry::Item {
-                            label: "Vastpinnen aan Dock".to_string(),
-                            shortcut: None,
-                            icon: MenuIconKind::Pin,
-                            destructive: false,
-                            action: ContextMenuAction::PinRunning {
-                                name: name.clone(),
-                                path: exe_path.clone(),
-                            },
-                        });
-                        entries.push(ContextMenuEntry::Separator);
+                        running_to_pin = Some((name.clone(), exe_path.clone()));
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_PIN_RUNNING,
+                            w!("Vastpinnen aan Dock"),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                    }
+                    SlotKind::Search => {
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_OPEN_SPOTLIGHT,
+                            w!("MacDock Spotlight openen (Alt+Space)"),
+                        );
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_OPEN_WIN_SEARCH,
+                            w!("Windows Zoeken openen (Win+S)"),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                     }
                     SlotKind::RecycleBin => {
-                        header_title = "Prullenbak".to_string();
-                        header_badge = if !self.recycle_bin.has_items {
-                            "Leeg".to_string()
-                        } else {
-                            format!("{} items", self.recycle_bin.item_count)
-                        };
-                        entries.push(ContextMenuEntry::Item {
-                            label: "Prullenbak openen".to_string(),
-                            shortcut: None,
-                            icon: MenuIconKind::TrashOpen,
-                            destructive: false,
-                            action: ContextMenuAction::OpenTrash,
-                        });
-                        entries.push(ContextMenuEntry::Item {
-                            label: "Prullenbak legen".to_string(),
-                            shortcut: None,
-                            icon: MenuIconKind::TrashEmpty,
-                            destructive: true,
-                            action: ContextMenuAction::EmptyTrash,
-                        });
-                        entries.push(ContextMenuEntry::Separator);
+                        is_trash = true;
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_OPEN_TRASH,
+                            w!("Prullenbak openen"),
+                        );
+                        let _ = AppendMenuW(
+                            menu,
+                            MF_STRING,
+                            CMD_EMPTY_TRASH,
+                            w!("Prullenbak legen"),
+                        );
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                     }
                     _ => {}
                 }
             }
         }
 
-        entries.push(ContextMenuEntry::Item {
-            label: "MacDock Instellingen...".to_string(),
-            shortcut: None,
-            icon: MenuIconKind::Settings,
-            destructive: false,
-            action: ContextMenuAction::OpenSettings,
-        });
-        entries.push(ContextMenuEntry::Item {
-            label: "App toevoegen via kiezer...".to_string(),
-            shortcut: None,
-            icon: MenuIconKind::AddApp,
-            destructive: false,
-            action: ContextMenuAction::OpenAppPicker,
-        });
-        entries.push(ContextMenuEntry::Item {
-            label: "Bladeren naar .exe / .lnk...".to_string(),
-            shortcut: None,
-            icon: MenuIconKind::Browse,
-            destructive: false,
-            action: ContextMenuAction::BrowseApp,
-        });
-        entries.push(ContextMenuEntry::Separator);
-        entries.push(ContextMenuEntry::PlacementBar {
-            current: self.settings.placement,
-        });
-        entries.push(ContextMenuEntry::Item {
-            label: if self.settings.dark_mode {
-                "Wissel naar licht thema".to_string()
-            } else {
-                "Wissel naar donker thema".to_string()
-            },
-            shortcut: None,
-            icon: MenuIconKind::Theme,
-            destructive: false,
-            action: ContextMenuAction::ToggleDarkMode,
-        });
-        entries.push(ContextMenuEntry::Separator);
-        entries.push(ContextMenuEntry::Item {
-            label: "Taakbalk herstellen".to_string(),
-            shortcut: Some("Ctrl+Shift+R".to_string()),
-            icon: MenuIconKind::RestoreTaskbar,
-            destructive: false,
-            action: ContextMenuAction::RestoreTaskbar,
-        });
-        entries.push(ContextMenuEntry::Item {
-            label: "MacDock afsluiten".to_string(),
-            shortcut: Some("Ctrl+Shift+Q".to_string()),
-            icon: MenuIconKind::Exit,
-            destructive: true,
-            action: ContextMenuAction::ExitMacDock,
-        });
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_OPEN_SETTINGS,
+            w!("MacDock Instellingen..."),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_ADD_APP_PICKER,
+            w!("App toevoegen via kiezer..."),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_BROWSE_APP,
+            w!("Bladeren naar .exe / .lnk..."),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, CMD_MOVE_BOTTOM, w!("Positie: Onder"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_MOVE_LEFT, w!("Positie: Links"));
+        let _ = AppendMenuW(menu, MF_STRING, CMD_MOVE_RIGHT, w!("Positie: Rechts"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_RESTORE_TASKBAR,
+            w!("Windows-taakbalk herstellen (Ctrl+Shift+R)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            CMD_EXIT_MACDOCK,
+            w!("MacDock afsluiten (Ctrl+Shift+Q)"),
+        );
 
         let mut pt_cur = POINT::default();
         let _ = GetCursorPos(&mut pt_cur);
-        open_context_menu(
-            self.hwnd,
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
             pt_cur.x,
             pt_cur.y,
-            header_title,
-            header_badge,
-            entries,
-        );
+            0,
+            self.hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            CMD_UNPIN_ITEM => {
+                if let Some(pidx) = pinned_to_remove {
+                    update_settings(|s| {
+                        if pidx < s.pinned_items.len() {
+                            s.pinned_items.remove(pidx);
+                        }
+                    });
+                }
+            }
+            CMD_PIN_RUNNING => {
+                if let Some((name, path)) = running_to_pin {
+                    pin_app_path(&path, Some(&name));
+                }
+            }
+            CMD_OPEN_TRASH if is_trash => launch_target("shell:RecycleBinFolder", None, None),
+            CMD_EMPTY_TRASH if is_trash => {
+                empty_recycle_bin(self.hwnd);
+                self.recycle_bin = query_recycle_bin();
+                self.rebuild_slots_and_layout(false);
+                self.render();
+            }
+            CMD_OPEN_SPOTLIGHT => toggle_spotlight_window(Some(&self.monitor)),
+            CMD_OPEN_WIN_SEARCH => open_windows_search(),
+            CMD_OPEN_SETTINGS => open_settings_window(),
+            CMD_ADD_APP_PICKER => open_app_picker_window(),
+            CMD_BROWSE_APP => browse_and_pin_app(self.hwnd),
+            CMD_MOVE_BOTTOM => update_settings(|s| s.move_with_floating_margin(DockPlacement::Bottom)),
+            CMD_MOVE_LEFT => update_settings(|s| s.move_with_floating_margin(DockPlacement::Left)),
+            CMD_MOVE_RIGHT => update_settings(|s| s.move_with_floating_margin(DockPlacement::Right)),
+            CMD_RESTORE_TASKBAR => {
+                restore_all_taskbars_safe();
+                update_settings(|s| s.hide_windows_taskbar = false);
+            }
+            CMD_EXIT_MACDOCK => exit_macdock_cleanly(),
+            _ => {}
+        }
     }
 }
 
@@ -2517,7 +2540,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         st.pill_rect_dip.left - 4.0,
                         st.pill_rect_dip.top - 14.0,
                         st.pill_rect_dip.right + 4.0,
-                        st.pill_rect_dip.bottom + 14.0,
+                        st.pill_rect_dip.bottom + 4.0,
                     );
                     if rect_contains(interactive, lx, ly) {
                         return LRESULT(1); // HTCLIENT
@@ -2544,7 +2567,6 @@ unsafe extern "system" fn dock_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 st.settings = current_settings();
-                st.recycle_bin = query_recycle_bin();
                 st.refresh_monitor_bounds();
                 st.apply_backdrop();
                 st.rebuild_slots_and_layout(true);
@@ -2705,6 +2727,8 @@ unsafe extern "system" fn dock_wnd_proc(
                 update_settings(|s| s.hide_windows_taskbar = false);
             } else if wparam.0 as i32 == HOTKEY_QUIT_MACDOCK {
                 exit_macdock_cleanly();
+            } else if wparam.0 as i32 == HOTKEY_SPOTLIGHT {
+                toggle_spotlight_window(None);
             }
             LRESULT(0)
         }
@@ -2715,7 +2739,16 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => {
+            if !ptr.is_null() {
+                let activate_msg = (*ptr).activate_existing_msg;
+                if activate_msg != 0 && msg == activate_msg {
+                    open_settings_window();
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
     }
 }
 `,
@@ -2724,21 +2757,25 @@ unsafe extern "system" fn dock_wnd_proc(
       path: 'src/render/d2d_topbar.rs',
       language: 'rust',
       summary: 'Direct2D + kristalheldere lage-alfa Acrylic Tahoe Liquid Glass bovenbalk met AppBar (ABE_TOP), fullscreen auto-hide, MacDock-gem menu, Wi-Fi/Volume/Batterij/Bel en live NL klok',
-      content: `use crate::render::d2d_context_menu::{ContextMenuAction, ContextMenuEntry, MenuIconKind};
-use crate::render::glass::{
+      content: `use crate::render::glass::{
     draw_gradient_tile, draw_text_line, draw_topbar_liquid_glass, make_text_format, pt,
     rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
 };
 use crate::settings::{resolve_tint_rgb, DockSettings};
-use crate::state::{current_settings, open_context_menu, WM_APP_SETTINGS_CHANGED};
+use crate::state::{
+    current_settings, exit_macdock_cleanly, open_app_picker_window, open_settings_window,
+    toggle_spotlight_window, update_settings, WM_APP_SETTINGS_CHANGED,
+};
 use crate::win32::appbar::{is_fullscreen_window_on_monitor, TopBarAppBar};
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::MonitorDescriptor;
 use crate::win32::shell_launch::{
     format_dutch_clock_now, get_foreground_app_label, open_notification_center, open_quick_settings,
+    to_wide,
 };
 use crate::win32::system_services::{query_battery_status, BatteryStatus};
-use windows::core::{w, Result};
+use crate::win32::taskbar::restore_all_taskbars_safe;
+use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
@@ -2750,15 +2787,24 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
 use windows::Win32::UI::Shell::{ABN_FULLSCREENAPP, ABN_POSCHANGED};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassExW, SetCursor, SetTimer, SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, IDC_ARROW, SW_HIDE, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, LoadCursorW, RegisterClassExW, SetCursor, SetTimer,
+    SetWindowLongPtrW, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    IDC_ARROW, MF_GRAYED, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WM_DESTROY, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP,
+    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const TOP_BAR_HEIGHT_DIP: f64 = 30.0;
 const TIMER_TOPBAR_POLL: usize = 11;
+
+const TB_CMD_SETTINGS: usize = 1;
+const TB_CMD_ADD_APP: usize = 2;
+const TB_CMD_TOGGLE_TASKBAR: usize = 3;
+const TB_CMD_RESTORE_TASKBAR: usize = 4;
+const TB_CMD_EXIT: usize = 5;
+const TB_CMD_SPOTLIGHT: usize = 6;
 
 struct TopBarState {
     hwnd: HWND,
@@ -2925,68 +2971,79 @@ impl TopBarState {
     }
 
     unsafe fn show_brand_menu(&self) {
-        let tb_label = if self.settings.hide_windows_taskbar {
-            "Windows-taakbalk weer tonen"
-        } else {
-            "Windows-taakbalk verbergen"
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
         };
-        let entries = vec![
-            ContextMenuEntry::Item {
-                label: "MacDock Instellingen...".to_string(),
-                shortcut: None,
-                icon: MenuIconKind::Settings,
-                destructive: false,
-                action: ContextMenuAction::OpenSettings,
-            },
-            ContextMenuEntry::Item {
-                label: "App toevoegen aan Dock...".to_string(),
-                shortcut: None,
-                icon: MenuIconKind::AddApp,
-                destructive: false,
-                action: ContextMenuAction::OpenAppPicker,
-            },
-            ContextMenuEntry::Separator,
-            ContextMenuEntry::PlacementBar {
-                current: self.settings.placement,
-            },
-            ContextMenuEntry::Item {
-                label: tb_label.to_string(),
-                shortcut: None,
-                icon: MenuIconKind::ToggleTaskbar,
-                destructive: false,
-                action: ContextMenuAction::ToggleHideTaskbar,
-            },
-            ContextMenuEntry::Item {
-                label: "Taakbalk herstellen".to_string(),
-                shortcut: Some("Ctrl+Shift+R".to_string()),
-                icon: MenuIconKind::RestoreTaskbar,
-                destructive: false,
-                action: ContextMenuAction::RestoreTaskbar,
-            },
-            ContextMenuEntry::Separator,
-            ContextMenuEntry::Item {
-                label: "MacDock afsluiten".to_string(),
-                shortcut: Some("Ctrl+Shift+Q".to_string()),
-                icon: MenuIconKind::Exit,
-                destructive: true,
-                action: ContextMenuAction::ExitMacDock,
-            },
-        ];
+        let ver_w = to_wide(&format!("MacDock Rust v{}", crate::APP_VERSION));
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(ver_w.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TB_CMD_SPOTLIGHT,
+            w!("Spotlight zoeken (Alt+Space)"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TB_CMD_SETTINGS,
+            w!("MacDock Instellingen..."),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TB_CMD_ADD_APP,
+            w!("App toevoegen aan Dock..."),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let tb_label = if self.settings.hide_windows_taskbar {
+            w!("Windows-taakbalk weer tonen")
+        } else {
+            w!("Windows-taakbalk verbergen")
+        };
+        let _ = AppendMenuW(menu, MF_STRING, TB_CMD_TOGGLE_TASKBAR, tb_label);
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TB_CMD_RESTORE_TASKBAR,
+            w!("Taakbalk direct herstellen (Ctrl+Shift+R)"),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            TB_CMD_EXIT,
+            w!("MacDock afsluiten (Ctrl+Shift+Q)"),
+        );
 
         let mut pt_cur = POINT::default();
         let _ = GetCursorPos(&mut pt_cur);
-        let anchor_y = (self.monitor.bounds.top
-            + (TOP_BAR_HEIGHT_DIP * self.dpi_scale()).round() as i32
-            + 4)
-        .max(pt_cur.y);
-        open_context_menu(
-            self.hwnd,
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
             pt_cur.x,
-            anchor_y,
-            "MacDock".to_string(),
-            "Bovenbalk".to_string(),
-            entries,
-        );
+            (self.monitor.bounds.top + (TOP_BAR_HEIGHT_DIP * self.dpi_scale()).round() as i32).max(pt_cur.y),
+            0,
+            self.hwnd,
+            None,
+        )
+        .0 as usize;
+        let _ = DestroyMenu(menu);
+
+        match cmd {
+            TB_CMD_SPOTLIGHT => toggle_spotlight_window(Some(&self.monitor)),
+            TB_CMD_SETTINGS => open_settings_window(),
+            TB_CMD_ADD_APP => open_app_picker_window(),
+            TB_CMD_TOGGLE_TASKBAR => update_settings(|s| {
+                s.hide_windows_taskbar = !s.hide_windows_taskbar;
+            }),
+            TB_CMD_RESTORE_TASKBAR => {
+                restore_all_taskbars_safe();
+                update_settings(|s| s.hide_windows_taskbar = false);
+            }
+            TB_CMD_EXIT => exit_macdock_cleanly(),
+            _ => {}
+        }
     }
 
     unsafe fn render(&mut self) {

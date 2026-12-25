@@ -353,10 +353,11 @@ impl SettingsState {
             rect_f(54.0, 20.0, SIDEBAR_W - 14.0, 44.0),
             fg,
         );
+        let subtitle = format!("Tahoe Liquid Glass • v{}", crate::APP_VERSION);
         draw_text_line(
             ctx,
             &self.small_fmt,
-            "Tahoe Liquid Glass • Rust",
+            &subtitle,
             rect_f(18.0, 58.0, SIDEBAR_W - 14.0, 76.0),
             muted,
         );
@@ -1297,41 +1298,56 @@ unsafe extern "system" fn settings_wnd_proc(
     {
       path: 'src/render/d2d_popovers.rs',
       language: 'rust',
-      summary: 'Zwevend Liquid Glass MacDock Startmenu, App-kiezer (met Bladeren-dialoog) en zwevende Dock-tooltip pill',
-      content: `use crate::dock_engine::StartMenuCategory;
+      summary: 'Zwevend Liquid Glass MacDock Startmenu, Spotlight (Alt+Space), App-kiezer (met Bladeren-dialoog) en zwevende Dock-tooltip pill',
+      content: `use crate::dock_engine::{
+    evaluate_spotlight_expression, score_spotlight_match, StartMenuCategory,
+};
 use crate::render::glass::{
     draw_liquid_glass_panel, draw_tahoe_window_surface, draw_text_line, make_text_format,
     rect_contains, rect_f, rgba, D2dSurface,
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    browse_and_pin_app, current_settings, on_app_picker_closed, on_start_menu_closed,
-    pin_app_path, toggle_start_favorite, WM_APP_SETTINGS_CHANGED,
+    browse_and_pin_app, current_settings, on_app_picker_closed, on_spotlight_closed,
+    on_start_menu_closed, open_settings_window, pin_app_path, restore_taskbar_emergency,
+    toggle_hide_taskbar, toggle_start_favorite, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
-use crate::win32::shell_launch::launch_target;
-use crate::win32::system_services::AppCandidate;
+use crate::win32::shell_launch::{
+    copy_text_to_clipboard, hibernate_computer, launch_target, lock_workstation,
+    open_windows_search, open_windows_start, restart_computer, shutdown_computer, sleep_computer,
+};
+use crate::win32::system_services::{
+    enumerate_all_open_windows, focus_window, AppCandidate, RunningWindowInfo,
+};
+use std::collections::HashSet;
 use windows::core::{w, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
-    LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
-    HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, MessageBoxW,
+    PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
+    IDC_ARROW, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, MF_SEPARATOR, MF_STRING,
+    SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 // ============================================================================
@@ -1340,6 +1356,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const SM_W: f32 = 540.0;
 const SM_H: f32 = 480.0;
+const SM_LIST_BOTTOM: f32 = SM_H - 56.0;
 
 #[derive(Clone)]
 enum StartAction {
@@ -1347,6 +1364,9 @@ enum StartAction {
     Launch(String),
     ToggleFav(String),
     Pin(String, String),
+    OpenWindowsStart,
+    LockPc,
+    OpenPowerMenu,
 }
 
 struct StartMenuState {
@@ -1363,6 +1383,7 @@ struct StartMenuState {
     query: String,
     scroll_y: f32,
     max_scroll: f32,
+    suppress_deactivate_close: bool,
     hits: Vec<(D2D_RECT_F, StartAction, bool)>,
 }
 
@@ -1464,6 +1485,7 @@ impl MacDockStartMenuWindow {
                 query: String::new(),
                 scroll_y: 0.0,
                 max_scroll: 0.0,
+                suppress_deactivate_close: false,
                 hits: Vec::new(),
             });
 
@@ -1623,7 +1645,7 @@ impl StartMenuState {
 
         // Scrollbare app-lijst
         let list_top = 132.0;
-        let list_bottom = SM_H - 16.0;
+        let list_bottom = SM_LIST_BOTTOM;
         ctx.PushAxisAlignedClip(
             &rect_f(14.0, list_top, SM_W - 14.0, list_bottom),
             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -1707,8 +1729,132 @@ impl StartMenuState {
         self.max_scroll = (total_h - (list_bottom - list_top)).max(0.0);
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
 
+        // Footer met Windows Start, Vergrendelen en Aan/Uit energie-opties (incl. Sluimerstand)
+        let sep_col = if dark {
+            rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            rgba(0.08, 0.14, 0.24, 0.12)
+        };
+        if let Ok(sb) = ctx.CreateSolidColorBrush(&sep_col, None) {
+            ctx.FillRectangle(&rect_f(18.0, SM_H - 48.0, SM_W - 18.0, SM_H - 47.0), &sb);
+        }
+
+        let btn_bg = if dark {
+            rgba(1.0, 1.0, 1.0, 0.09)
+        } else {
+            rgba(0.10, 0.16, 0.26, 0.09)
+        };
+        let power_bg = if dark {
+            rgba(0.92, 0.34, 0.36, 0.22)
+        } else {
+            rgba(0.86, 0.24, 0.28, 0.14)
+        };
+        let footer_btns = [
+            (
+                rect_f(18.0, SM_H - 40.0, 134.0, SM_H - 12.0),
+                "Windows Start",
+                btn_bg,
+                StartAction::OpenWindowsStart,
+            ),
+            (
+                rect_f(SM_W - 228.0, SM_H - 40.0, SM_W - 118.0, SM_H - 12.0),
+                "Vergrendelen",
+                btn_bg,
+                StartAction::LockPc,
+            ),
+            (
+                rect_f(SM_W - 110.0, SM_H - 40.0, SM_W - 18.0, SM_H - 12.0),
+                "Aan/Uit ▾",
+                power_bg,
+                StartAction::OpenPowerMenu,
+            ),
+        ];
+        for (br, label, bg, action) in footer_btns {
+            if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: br,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    &b,
+                );
+            }
+            draw_text_line(ctx, &self.center_fmt, label, br, fg);
+            self.hits.push((br, action, false));
+        }
+
         let _ = ctx.EndDraw(None, None);
         self.surface.present();
+    }
+
+    unsafe fn open_power_menu(&mut self, hwnd: HWND) -> bool {
+        self.suppress_deactivate_close = true;
+        let mut should_close = false;
+        if let Ok(menu) = CreatePopupMenu() {
+            let _ = AppendMenuW(menu, MF_STRING, 1, w!("Vergrendelen"));
+            let _ = AppendMenuW(menu, MF_STRING, 2, w!("Slaapstand"));
+            let _ = AppendMenuW(menu, MF_STRING, 3, w!("Sluimerstand"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(menu, MF_STRING, 4, w!("Opnieuw opstarten..."));
+            let _ = AppendMenuW(menu, MF_STRING, 5, w!("Afsluiten..."));
+
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                pt.x,
+                pt.y,
+                0,
+                hwnd,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+
+            match cmd.0 {
+                1 => {
+                    should_close = true;
+                    lock_workstation();
+                }
+                2 => {
+                    should_close = true;
+                    sleep_computer();
+                }
+                3 => {
+                    should_close = true;
+                    hibernate_computer();
+                }
+                4 => {
+                    let res = MessageBoxW(
+                        hwnd,
+                        w!("Weet je zeker dat je Windows opnieuw wilt opstarten?"),
+                        w!("MacDock - Opnieuw opstarten"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    );
+                    if res == IDYES {
+                        should_close = true;
+                        restart_computer();
+                    }
+                }
+                5 => {
+                    let res = MessageBoxW(
+                        hwnd,
+                        w!("Weet je zeker dat je de pc wilt afsluiten?"),
+                        w!("MacDock - Afsluiten"),
+                        MB_YESNO | MB_ICONWARNING,
+                    );
+                    if res == IDYES {
+                        should_close = true;
+                        shutdown_computer();
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.suppress_deactivate_close = false;
+        should_close
     }
 }
 
@@ -1745,7 +1891,8 @@ unsafe extern "system" fn start_menu_wnd_proc(
         }
         WM_ACTIVATE => {
             // Sluit zwevend Startmenu automatisch bij klik buiten het venster
-            if (wparam.0 & 0xFFFF) == 0 {
+            let suppress = !ptr.is_null() && (*ptr).suppress_deactivate_close;
+            if (wparam.0 & 0xFFFF) == 0 && !suppress {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             LRESULT(0)
@@ -1786,7 +1933,7 @@ unsafe extern "system" fn start_menu_wnd_proc(
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
                 let hits = st.hits.clone();
                 for (r, action, scrollable) in hits {
-                    if scrollable && (y < 132.0 || y > SM_H - 16.0) {
+                    if scrollable && (y < 132.0 || y > SM_LIST_BOTTOM) {
                         continue;
                     }
                     if rect_contains(r, x, y) {
@@ -1802,6 +1949,19 @@ unsafe extern "system" fn start_menu_wnd_proc(
                             StartAction::Launch(path) => {
                                 launch_target(&path, None, None);
                                 let _ = DestroyWindow(hwnd);
+                            }
+                            StartAction::OpenWindowsStart => {
+                                let _ = DestroyWindow(hwnd);
+                                open_windows_start();
+                            }
+                            StartAction::LockPc => {
+                                let _ = DestroyWindow(hwnd);
+                                lock_workstation();
+                            }
+                            StartAction::OpenPowerMenu => {
+                                if st.open_power_menu(hwnd) {
+                                    let _ = DestroyWindow(hwnd);
+                                }
                             }
                         }
                         break;
@@ -2433,6 +2593,749 @@ unsafe extern "system" fn tooltip_wnd_proc(
     match msg {
         WM_PAINT => {
             let _ = ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ============================================================================
+// 4. MACDOC SPOTLIGHT (Alt+Space: Open Vensters, Apps, Rekenmachine & Acties)
+// ============================================================================
+
+const SP_W: f32 = 660.0;
+const SP_H: f32 = 500.0;
+
+#[derive(Clone)]
+enum SpotlightExec {
+    CopyCalc(String),
+    FocusWindow(isize),
+    LaunchApp(String, Option<String>, Option<String>),
+    SysHibernate,
+    SysSleep,
+    SysLock,
+    SysSettings,
+    SysToggleTaskbar,
+    SysRestoreTaskbar,
+    SysTrash,
+    SysWinSearch,
+    SysRestart,
+    SysShutdown,
+}
+
+#[derive(Clone)]
+struct SpotlightItem {
+    badge: &'static str,
+    badge_color: D2D1_COLOR_F,
+    title: String,
+    subtitle: String,
+    exec: SpotlightExec,
+}
+
+struct SpotlightState {
+    hwnd: HWND,
+    dpi_scale: f64,
+    settings: DockSettings,
+    candidates: Vec<AppCandidate>,
+    open_windows: Vec<RunningWindowInfo>,
+    surface: D2dSurface,
+    input_fmt: IDWriteTextFormat,
+    title_fmt: IDWriteTextFormat,
+    sub_fmt: IDWriteTextFormat,
+    badge_fmt: IDWriteTextFormat,
+    right_fmt: IDWriteTextFormat,
+    query: String,
+    results: Vec<SpotlightItem>,
+    row_rects: Vec<D2D_RECT_F>,
+    selected: usize,
+    suppress_deactivate_close: bool,
+}
+
+pub struct MacDockSpotlightWindow {
+    hwnd: HWND,
+}
+
+impl MacDockSpotlightWindow {
+    pub fn create(
+        settings: DockSettings,
+        monitor: MonitorDescriptor,
+        candidates: Vec<AppCandidate>,
+    ) -> Result<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = w!("MacDockRustSpotlightWindow");
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(spotlight_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: arrow,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
+            let w_px = (SP_W as f64 * dpi_scale).round() as i32;
+            let h_px = (SP_H as f64 * dpi_scale).round() as i32;
+            let x = monitor.work_area.left + (monitor.work_area.width - w_px) / 2;
+            let y = (monitor.work_area.top + (monitor.work_area.height as f64 * 0.16).round() as i32)
+                .max(monitor.work_area.top + (38.0 * dpi_scale).round() as i32);
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("MacDock Spotlight"),
+                WS_POPUP,
+                x,
+                y,
+                w_px,
+                h_px,
+                None,
+                None,
+                hinstance,
+                None,
+            )?;
+
+            let surface = D2dSurface::create(hwnd, w_px as u32, h_px as u32, dpi_scale)?;
+            let input_fmt =
+                make_text_format(&surface.dwrite, 16.5, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let title_fmt =
+                make_text_format(&surface.dwrite, 13.0, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let sub_fmt =
+                make_text_format(&surface.dwrite, 11.0, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let badge_fmt =
+                make_text_format(&surface.dwrite, 9.5, 2, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let right_fmt =
+                make_text_format(&surface.dwrite, 11.0, 1, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+
+            let open_windows = enumerate_all_open_windows();
+            let mut st = Box::new(SpotlightState {
+                hwnd,
+                dpi_scale,
+                settings,
+                candidates,
+                open_windows,
+                surface,
+                input_fmt,
+                title_fmt,
+                sub_fmt,
+                badge_fmt,
+                right_fmt,
+                query: String::new(),
+                results: Vec::new(),
+                row_rects: Vec::new(),
+                selected: 0,
+                suppress_deactivate_close: false,
+            });
+
+            st.apply_backdrop();
+            st.rebuild_results();
+            st.render();
+
+            let raw = Box::into_raw(st);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for MacDockSpotlightWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+impl SpotlightState {
+    unsafe fn apply_backdrop(&self) {
+        let tint = resolve_tint_rgb(
+            &self.settings.dock_tint,
+            &self.settings.custom_tint_hex,
+            self.settings.dark_mode,
+        );
+        apply_window_backdrop(
+            self.hwnd,
+            BackdropMode::CrystalAcrylic,
+            &self.settings.glass_material,
+            self.settings.dark_mode,
+            true,
+            tint,
+        );
+    }
+
+    fn rebuild_results(&mut self) {
+        self.results.clear();
+        let raw = self.query.trim();
+        let q = raw.to_ascii_lowercase();
+
+        // 1. Live Inline Rekenmachine
+        if let Some(ans) = evaluate_spotlight_expression(raw) {
+            self.results.push(SpotlightItem {
+                badge: "REKENMACHINE",
+                badge_color: rgba(0.22, 0.74, 0.97, 1.0),
+                title: format!("= {}", ans),
+                subtitle: format!("{}   •   Enter om naar klembord te kopiëren", raw),
+                exec: SpotlightExec::CopyCalc(ans),
+            });
+        }
+
+        // 2. Open Vensters (meerdere vensters van dezelfde app per titel te kiezen)
+        let mut win_hits: Vec<(i32, &RunningWindowInfo)> = Vec::new();
+        for w in &self.open_windows {
+            if q.is_empty() {
+                win_hits.push((55, w));
+            } else {
+                let s = score_spotlight_match(&q, &w.title)
+                    .max(score_spotlight_match(&q, &w.process_stem));
+                if s > 0 {
+                    win_hits.push((s, w));
+                }
+            }
+        }
+        win_hits.sort_by(|a, b| b.0.cmp(&a.0));
+        let max_wins = if q.is_empty() { 5 } else { 4 };
+        for (_, w) in win_hits.into_iter().take(max_wins) {
+            self.results.push(SpotlightItem {
+                badge: "OPEN VENSTER",
+                badge_color: rgba(0.20, 0.83, 0.60, 1.0),
+                title: w.title.clone(),
+                subtitle: w.process_stem.clone(),
+                exec: SpotlightExec::FocusWindow(w.hwnd.0 as isize),
+            });
+        }
+
+        // 3. Vastgezette & Geïnstalleerde Apps
+        let mut seen = HashSet::new();
+        let mut app_hits: Vec<(i32, SpotlightItem)> = Vec::new();
+        for p in &self.settings.pinned_items {
+            let key = p.target_path.to_ascii_lowercase();
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let sc = if q.is_empty() {
+                35
+            } else {
+                score_spotlight_match(&q, &p.display_name)
+            };
+            if sc > 0 {
+                app_hits.push((
+                    sc + 10,
+                    SpotlightItem {
+                        badge: "DOCK APP",
+                        badge_color: rgba(0.38, 0.65, 0.98, 1.0),
+                        title: p.display_name.clone(),
+                        subtitle: "Vastgezet in MacDock".to_string(),
+                        exec: SpotlightExec::LaunchApp(
+                            p.target_path.clone(),
+                            p.arguments.clone(),
+                            p.working_directory.clone(),
+                        ),
+                    },
+                ));
+            }
+        }
+        if !q.is_empty() {
+            for c in &self.candidates {
+                let key = c.target_path.to_ascii_lowercase();
+                if !key.is_empty() && !seen.insert(key) {
+                    continue;
+                }
+                let sc = score_spotlight_match(&q, &c.display_name);
+                if sc > 0 {
+                    app_hits.push((
+                        sc,
+                        SpotlightItem {
+                            badge: if c.is_system { "SYSTEEM APP" } else { "APP" },
+                            badge_color: rgba(0.51, 0.55, 0.97, 1.0),
+                            title: c.display_name.clone(),
+                            subtitle: c.source_label.clone(),
+                            exec: SpotlightExec::LaunchApp(c.target_path.clone(), None, None),
+                        },
+                    ));
+                }
+            }
+        }
+        app_hits.sort_by(|a, b| b.0.cmp(&a.0));
+        let max_apps = if q.is_empty() { 3 } else { 4 };
+        for (_, item) in app_hits.into_iter().take(max_apps) {
+            if self.results.len() < 8 {
+                self.results.push(item);
+            }
+        }
+
+        // 4. Snelle Systeemacties (NL + EN trefwoorden)
+        if !q.is_empty() {
+            let cmds: &[(&str, &str, &str, SpotlightExec)] = &[
+                (
+                    "Sluimerstand",
+                    "Pc in sluimerstand zetten (Hibernate)",
+                    "sluimerstand hibernate energie power",
+                    SpotlightExec::SysHibernate,
+                ),
+                (
+                    "Slaapstand",
+                    "Pc in slaapstand zetten (Sleep)",
+                    "slaapstand sleep energie power",
+                    SpotlightExec::SysSleep,
+                ),
+                (
+                    "Scherm vergrendelen",
+                    "Windows-sessie vergrendelen (Win+L)",
+                    "vergrendelen lock screen",
+                    SpotlightExec::SysLock,
+                ),
+                (
+                    "MacDock Instellingen",
+                    "Tahoe Liquid Glass instellingen openen",
+                    "instellingen settings configuratie thema",
+                    SpotlightExec::SysSettings,
+                ),
+                (
+                    "Windows-taakbalk tonen / verbergen",
+                    "Schakel de Windows 11-taakbalk in of uit",
+                    "taakbalk taskbar toggle verbergen tonen",
+                    SpotlightExec::SysToggleTaskbar,
+                ),
+                (
+                    "Windows-taakbalk nu herstellen",
+                    "Noodherstel voor originele taakbalk (Ctrl+Shift+R)",
+                    "herstel restore taakbalk taskbar",
+                    SpotlightExec::SysRestoreTaskbar,
+                ),
+                (
+                    "Prullenbak openen",
+                    "Windows Prullenbak verkennen",
+                    "prullenbak trash recycle bin",
+                    SpotlightExec::SysTrash,
+                ),
+                (
+                    "Windows Zoeken (Win+S)",
+                    "Standaard Windows 11 Zoeken openen",
+                    "windows zoeken search",
+                    SpotlightExec::SysWinSearch,
+                ),
+                (
+                    "Opnieuw opstarten...",
+                    "Windows opnieuw opstarten (met bevestiging)",
+                    "opnieuw opstarten restart reboot herstarten",
+                    SpotlightExec::SysRestart,
+                ),
+                (
+                    "Afsluiten...",
+                    "De pc uitschakelen (met bevestiging)",
+                    "afsluiten shutdown uitschakelen power off",
+                    SpotlightExec::SysShutdown,
+                ),
+            ];
+            for (title, sub, kw, exec) in cmds {
+                if self.results.len() >= 8 {
+                    break;
+                }
+                if score_spotlight_match(&q, title) > 0 || score_spotlight_match(&q, kw) > 0 {
+                    self.results.push(SpotlightItem {
+                        badge: "SYSTEEM",
+                        badge_color: rgba(0.91, 0.47, 0.98, 1.0),
+                        title: (*title).to_string(),
+                        subtitle: (*sub).to_string(),
+                        exec: exec.clone(),
+                    });
+                }
+            }
+        }
+
+        if self.selected >= self.results.len() {
+            self.selected = 0;
+        }
+    }
+
+    unsafe fn render(&mut self) {
+        self.row_rects.clear();
+        let ctx = &self.surface.d2d_context;
+        let dark = self.settings.dark_mode;
+        let fg = if dark {
+            rgba(0.96, 0.98, 1.0, 0.97)
+        } else {
+            rgba(0.06, 0.09, 0.16, 0.96)
+        };
+        let muted = if dark {
+            rgba(0.76, 0.84, 0.94, 0.72)
+        } else {
+            rgba(0.24, 0.30, 0.40, 0.74)
+        };
+        let sep = if dark {
+            rgba(1.0, 1.0, 1.0, 0.12)
+        } else {
+            rgba(0.06, 0.09, 0.16, 0.12)
+        };
+
+        ctx.BeginDraw();
+        ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, SP_W, SP_H), 20.0, dark, true);
+
+        // Zoekbalk bovenaan
+        let accent = rgba(0.22, 0.74, 0.97, 0.96);
+        draw_text_line(ctx, &self.input_fmt, "⌕", rect_f(20.0, 14.0, 44.0, 52.0), accent);
+
+        let prompt = if self.query.is_empty() {
+            "Zoek open vensters, apps, berekeningen (128 * 4.5) of acties...".to_string()
+        } else {
+            format!("{}|", self.query)
+        };
+        draw_text_line(
+            ctx,
+            &self.input_fmt,
+            &prompt,
+            rect_f(48.0, 14.0, SP_W - 106.0, 52.0),
+            if self.query.is_empty() { muted } else { fg },
+        );
+
+        // Alt+Space chip
+        let chip_r = rect_f(SP_W - 96.0, 22.0, SP_W - 18.0, 44.0);
+        let chip_bg = if dark {
+            rgba(1.0, 1.0, 1.0, 0.10)
+        } else {
+            rgba(0.06, 0.09, 0.16, 0.08)
+        };
+        if let Ok(cb) = ctx.CreateSolidColorBrush(&chip_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: chip_r,
+                    radiusX: 6.0,
+                    radiusY: 6.0,
+                },
+                &cb,
+            );
+        }
+        draw_text_line(ctx, &self.badge_fmt, "Alt+Space", chip_r, muted);
+
+        if let Ok(sb) = ctx.CreateSolidColorBrush(&sep, None) {
+            ctx.FillRectangle(&rect_f(14.0, 62.0, SP_W - 14.0, 63.0), &sb);
+            ctx.FillRectangle(&rect_f(14.0, SP_H - 36.0, SP_W - 14.0, SP_H - 35.0), &sb);
+        }
+
+        // Resultatenlijst (max 8 rijen)
+        if self.results.is_empty() {
+            draw_text_line(
+                ctx,
+                &self.sub_fmt,
+                "Geen overeenkomende vensters, apps of systeemacties gevonden.",
+                rect_f(24.0, 82.0, SP_W - 24.0, 108.0),
+                muted,
+            );
+        } else {
+            let mut y = 72.0;
+            for (idx, item) in self.results.iter().enumerate() {
+                let row_r = rect_f(12.0, y, SP_W - 12.0, y + 46.0);
+                let is_sel = idx == self.selected;
+                if is_sel {
+                    let sel_bg = if dark {
+                        rgba(0.22, 0.74, 0.97, 0.24)
+                    } else {
+                        rgba(0.01, 0.52, 0.78, 0.16)
+                    };
+                    let sel_rim = rgba(0.49, 0.83, 0.99, 0.48);
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: row_r,
+                        radiusX: 11.0,
+                        radiusY: 11.0,
+                    };
+                    if let Ok(b) = ctx.CreateSolidColorBrush(&sel_bg, None) {
+                        ctx.FillRoundedRectangle(&rr, &b);
+                    }
+                    if let Ok(rb) = ctx.CreateSolidColorBrush(&sel_rim, None) {
+                        ctx.DrawRoundedRectangle(&rr, &rb, 1.0, None);
+                    }
+                }
+
+                // Kleuraccent-tegel links
+                let icon_r = rect_f(22.0, y + 8.0, 52.0, y + 38.0);
+                let mut tile_col = item.badge_color;
+                tile_col.a = if dark { 0.22 } else { 0.16 };
+                if let Ok(tb) = ctx.CreateSolidColorBrush(&tile_col, None) {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: icon_r,
+                            radiusX: 8.0,
+                            radiusY: 8.0,
+                        },
+                        &tb,
+                    );
+                }
+                let glyph = match item.badge {
+                    "REKENMACHINE" => "=",
+                    "OPEN VENSTER" => "❐",
+                    "SYSTEEM" => "⌘",
+                    _ => "●",
+                };
+                draw_text_line(ctx, &self.badge_fmt, glyph, icon_r, item.badge_color);
+
+                draw_text_line(
+                    ctx,
+                    &self.title_fmt,
+                    &item.title,
+                    rect_f(62.0, y + 5.0, SP_W - 134.0, y + 25.0),
+                    fg,
+                );
+                draw_text_line(
+                    ctx,
+                    &self.sub_fmt,
+                    &item.subtitle,
+                    rect_f(62.0, y + 24.0, SP_W - 134.0, y + 42.0),
+                    muted,
+                );
+
+                // Categorie-badge rechts
+                let badge_r = rect_f(SP_W - 124.0, y + 13.0, SP_W - 22.0, y + 33.0);
+                if let Ok(bb) = ctx.CreateSolidColorBrush(&tile_col, None) {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: badge_r,
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        &bb,
+                    );
+                }
+                draw_text_line(ctx, &self.badge_fmt, item.badge, badge_r, item.badge_color);
+
+                self.row_rects.push(row_r);
+                y += 48.0;
+            }
+        }
+
+        // Footer met sneltoetsen + versienummer
+        draw_text_line(
+            ctx,
+            &self.sub_fmt,
+            "↑↓ Navigeren   •   Enter Openen / Kopiëren   •   Esc Sluiten",
+            rect_f(18.0, SP_H - 32.0, SP_W - 140.0, SP_H - 6.0),
+            muted,
+        );
+        let ver_str = format!("MacDock v{}", crate::APP_VERSION);
+        draw_text_line(
+            ctx,
+            &self.right_fmt,
+            &ver_str,
+            rect_f(SP_W - 140.0, SP_H - 32.0, SP_W - 18.0, SP_H - 6.0),
+            muted,
+        );
+
+        let _ = ctx.EndDraw(None, None);
+        self.surface.present();
+    }
+
+    unsafe fn execute_selected(&mut self, hwnd: HWND) -> bool {
+        let Some(item) = self.results.get(self.selected).cloned() else {
+            return false;
+        };
+        match item.exec {
+            SpotlightExec::CopyCalc(ans) => {
+                copy_text_to_clipboard(&ans);
+                true
+            }
+            SpotlightExec::FocusWindow(raw_h) => {
+                focus_window(HWND(raw_h as *mut core::ffi::c_void));
+                true
+            }
+            SpotlightExec::LaunchApp(path, args, dir) => {
+                launch_target(&path, args.as_deref(), dir.as_deref());
+                true
+            }
+            SpotlightExec::SysHibernate => {
+                hibernate_computer();
+                true
+            }
+            SpotlightExec::SysSleep => {
+                sleep_computer();
+                true
+            }
+            SpotlightExec::SysLock => {
+                lock_workstation();
+                true
+            }
+            SpotlightExec::SysSettings => {
+                open_settings_window();
+                true
+            }
+            SpotlightExec::SysToggleTaskbar => {
+                toggle_hide_taskbar();
+                true
+            }
+            SpotlightExec::SysRestoreTaskbar => {
+                restore_taskbar_emergency();
+                true
+            }
+            SpotlightExec::SysTrash => {
+                launch_target("shell:RecycleBinFolder", None, None);
+                true
+            }
+            SpotlightExec::SysWinSearch => {
+                open_windows_search();
+                true
+            }
+            SpotlightExec::SysRestart => {
+                self.suppress_deactivate_close = true;
+                let res = MessageBoxW(
+                    hwnd,
+                    w!("Weet je zeker dat je Windows opnieuw wilt opstarten?"),
+                    w!("MacDock - Opnieuw opstarten"),
+                    MB_YESNO | MB_ICONQUESTION,
+                );
+                self.suppress_deactivate_close = false;
+                if res == IDYES {
+                    restart_computer();
+                    true
+                } else {
+                    false
+                }
+            }
+            SpotlightExec::SysShutdown => {
+                self.suppress_deactivate_close = true;
+                let res = MessageBoxW(
+                    hwnd,
+                    w!("Weet je zeker dat je de pc wilt afsluiten?"),
+                    w!("MacDock - Afsluiten"),
+                    MB_YESNO | MB_ICONWARNING,
+                );
+                self.suppress_deactivate_close = false;
+                if res == IDYES {
+                    shutdown_computer();
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn spotlight_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SpotlightState;
+    match msg {
+        WM_NCHITTEST => LRESULT(1),
+        WM_SETCURSOR => {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            if !ptr.is_null() {
+                (*ptr).render();
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            let suppress = !ptr.is_null() && (*ptr).suppress_deactivate_close;
+            if (wparam.0 & 0xFFFF) == 0 && !suppress {
+                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    let _ = DestroyWindow(hwnd);
+                } else if vk == VK_DOWN.0 || vk == VK_TAB.0 {
+                    if !st.results.is_empty() {
+                        st.selected = (st.selected + 1) % st.results.len();
+                        st.render();
+                    }
+                } else if vk == VK_UP.0 {
+                    if !st.results.is_empty() {
+                        st.selected = (st.selected + st.results.len() - 1) % st.results.len();
+                        st.render();
+                    }
+                } else if vk == VK_RETURN.0 && st.execute_selected(hwnd) {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                    if ch == '\\u{08}' {
+                        st.query.pop();
+                        st.selected = 0;
+                        st.rebuild_results();
+                        st.render();
+                    } else if ch == '\\u{1b}' || ch == '\\r' || ch == '\\n' || ch == '\\t' {
+                        // Afgehandeld in WM_KEYDOWN
+                    } else if !ch.is_control() && st.query.len() < 80 {
+                        st.query.push(ch);
+                        st.selected = 0;
+                        st.rebuild_results();
+                        st.render();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                for (i, r) in st.row_rects.iter().enumerate() {
+                    if rect_contains(*r, x, y) {
+                        if st.selected != i {
+                            st.selected = i;
+                            st.render();
+                        }
+                        break;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                let rects = st.row_rects.clone();
+                for (i, r) in rects.iter().enumerate() {
+                    if rect_contains(*r, x, y) {
+                        st.selected = i;
+                        if st.execute_selected(hwnd) {
+                            let _ = DestroyWindow(hwnd);
+                        }
+                        break;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            on_spotlight_closed();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

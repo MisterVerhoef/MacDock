@@ -4,19 +4,20 @@
 
 This repository contains:
 1. **Interactive Web Configurator & Exporter** (`React` + `Vite` + `TypeScript`) — preview dock presets, customize appearance, simulate multi-monitor setups, and download ready-to-run Windows 11 packages.
-2. **Native C# Windows 11 Executable (`MacDock.exe`)** — zero-SDK standalone `.NET Framework 4.8` WPF + Win32 implementation (primary full-featured Windows build).
-3. **Pure Rust Windows 11 Executable (`MacDock-Rust.exe`)** — native Raw Win32 + Direct2D + DirectComposition starter build with shared settings compatibility.
+2. **Native C# Windows 11 Executable (`MacDock.exe`, v0.3.0)** — zero-SDK standalone `.NET Framework 4.8` WPF + Win32 implementation.
+3. **Pure Rust Windows 11 Executable (`MacDock-Rust.exe`, v0.3.0)** — native Raw Win32 + Direct2D + DirectComposition Tahoe Liquid Glass implementation with feature parity and shared settings compatibility.
 4. **Automated GitHub Actions Builds** — automatically compiles and publishes both `MacDock.exe` and `MacDock-Rust.exe` on every push.
 
 ---
 
 ## Key Features
 
+- **MacDock Spotlight (`Alt+Space`)**: Floating Tahoe Liquid Glass quick launcher across both C# and Rust builds—switch between individual open app windows by title, launch installed or pinned apps, calculate math expressions inline (press `Enter` to copy), and trigger quick system actions (`Sluimerstand`, `Slaapstand`, `Vergrendelen`, `Instellingen`, taskbar toggle/restore). Left-click the Dock Search icon for Spotlight, or right-click for Windows Search (`Win+S`).
 - **Liquid Glass Dock**: Translucent optical glass (`liquid-glass`, `frosted`, `solid`), tint presets, corner radius, edge offset, icon spacing, padding, running-app indicators, and smooth hover magnification.
 - **Native Windows AppBar Top Menu Bar**: Registers via `SHAppBarMessage` (`ABE_TOP`) so maximized app windows snap cleanly below the top bar without overlapping.
 - **Fullscreen Game & Video Auto-Hide**: Automatically hides the top bar on the affected monitor when a fullscreen game or video runs, without shifting background maximized windows.
-- **Safe Windows 11 Taskbar Replacement**: Hides primary and secondary Windows taskbars (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) cleanly without ever killing `explorer.exe`.
-- **Built-In Start Menu & Shell-Overlay Ducking**: Includes a floating MacDock Start Menu (`Favorieten`, `Geïnstalleerd`, `Systeem`) and automatically ducks out of the way when native Windows Start, Search, or Quick Settings overlays open.
+- **Safe Windows 11 Taskbar Replacement & Single-Instance Protection**: Hides primary and secondary Windows taskbars (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`) cleanly without ever killing `explorer.exe`. A shared single-instance guard prevents duplicate launches (even across C# and Rust builds) and focuses Settings on the running instance instead.
+- **Built-In Start Menu & Shell-Overlay Ducking**: Includes a floating MacDock Start Menu (`Favorieten`, `Geïnstalleerd`, `Systeem`, plus Hibernate/`Sluimerstand` power options) and automatically ducks out of the way when native Windows Start, Search, or Quick Settings overlays open.
 - **Multi-Monitor & PerMonitorV2 DPI Support**: Handles 3+ displays with mixed DPI scaling (`100%`–`200%`), bottom/left/right floating placement, and smooth animated auto-hide.
 - **Shared Settings File**: Both C# and Rust builds read and write `%LocalAppData%\MacDock\settings.json`.
 

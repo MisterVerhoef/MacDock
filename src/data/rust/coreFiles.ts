@@ -76,9 +76,9 @@ De instellingen zijn 1-op-1 compatibel met de C#-versie via \`%LocalAppData%\\Ma
       summary: 'Cargo manifest met windows-rs (Win32/Direct2D/DirectWrite/DirectComposition/DWM/WIC), serde en release-optimalisatie',
       content: `[package]
 name = "macdock"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "MacDock voor Windows 11 — Puur Rust (Raw Win32 + Direct2D + DirectComposition + Liquid Glass)"
+description = "MacDock voor Windows 11 — Puur Rust (Raw Win32 + Direct2D + DirectComposition + Liquid Glass + Spotlight)"
 
 [[bin]]
 name = "macdock"
@@ -107,8 +107,10 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_Environment",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Power",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
@@ -158,7 +160,7 @@ panic = "unwind"
       summary: 'Windows 11 PerMonitorV2 DPI-awareness manifest voor scherpe 100%-200% schaling',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="1.0.0.0" name="MacDock.Rust.Windows11"/>
+  <assemblyIdentity version="0.3.0.0" name="MacDock.Rust.Windows11"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -186,7 +188,22 @@ mod settings;
 mod state;
 mod win32;
 
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 use crate::settings::DockSettingsStore;
+
+#[cfg(windows)]
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::ReleaseMutex(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
 
 #[cfg(windows)]
 fn run_windows_app() -> windows::core::Result<()> {
@@ -197,20 +214,31 @@ fn run_windows_app() -> windows::core::Result<()> {
     use crate::win32::system_services::sync_startup_registry;
     use crate::win32::taskbar::{install_panic_restore_hook, TaskbarFailsafeGuard};
     use windows::core::w;
-    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, LPARAM, WPARAM};
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, TranslateMessage, MSG,
+        DispatchMessageW, GetMessageW, PostMessageW, RegisterWindowMessageW, TranslateMessage,
+        HWND_BROADCAST, MSG,
+    };
+
+    // Controleer single-instance mutex (gedeeld met de C#-versie) VOORDAT taakbalk of AppBar wordt aangeraakt!
+    let _instance_guard = unsafe {
+        let handle = CreateMutexW(None, true, w!("Local\\\\MacDock_SingleInstance_Mutex_v1"))?;
+        if windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
+            let activate_msg = RegisterWindowMessageW(w!("MacDock_ActivateExistingInstance_v1"));
+            if activate_msg != 0 {
+                let _ = PostMessageW(HWND_BROADCAST, activate_msg, WPARAM(0), LPARAM(0));
+            }
+            let _ = CloseHandle(handle);
+            return Ok(());
+        }
+        SingleInstanceGuard(handle)
     };
 
     install_panic_restore_hook();
 
     unsafe {
-        let _mutex = CreateMutexW(None, true, w!("MacDock_Rust_SingleInstance_Mutex"))?;
-        if windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
-            return Ok(());
-        }
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
@@ -243,7 +271,8 @@ fn run_windows_app() -> Result<(), Box<dyn std::error::Error>> {
     let store = DockSettingsStore::new();
     let cfg = store.default_settings();
     println!(
-        "MacDock Rust core geladen ({} vastgezette apps). Compileer op Windows 11 voor de Direct2D Liquid Glass UI.",
+        "MacDock Rust v{} core geladen ({} vastgezette apps). Compileer op Windows 11 voor de Direct2D Liquid Glass UI.",
+        APP_VERSION,
         cfg.pinned_items.len()
     );
     Ok(())
@@ -922,6 +951,265 @@ mod tests {
         assert!(is_system_app_path("C:\\\\Windows\\\\System32\\\\services.msc", "Startmenu"));
         assert!(!is_system_app_path("C:\\\\Users\\\\Gebruiker\\\\AppData\\\\Local\\\\Discord\\\\Update.exe", "Startmenu"));
     }
+
+    #[test]
+    fn spotlight_calculator_evaluates_math_and_ignores_plain_numbers() {
+        assert_eq!(evaluate_spotlight_expression("128 * 4.5").as_deref(), Some("576"));
+        assert_eq!(evaluate_spotlight_expression("(42 + 8) / 2").as_deref(), Some("25"));
+        assert_eq!(evaluate_spotlight_expression("19,95 * 2").as_deref(), Some("39.9"));
+        assert_eq!(evaluate_spotlight_expression("2^10").as_deref(), Some("1024"));
+        assert_eq!(evaluate_spotlight_expression("sqrt(144) + 3").as_deref(), Some("15"));
+        assert_eq!(evaluate_spotlight_expression("200 * 15%").as_deref(), Some("30"));
+        assert_eq!(evaluate_spotlight_expression("2026"), None);
+        assert_eq!(evaluate_spotlight_expression("10 / 0"), None);
+    }
+
+    #[test]
+    fn spotlight_query_scoring_prioritizes_exact_and_prefix_matches() {
+        assert!(score_spotlight_match("code", "Code") > score_spotlight_match("code", "VS Code"));
+        assert!(score_spotlight_match("edge", "Edge Browser") > score_spotlight_match("edge", "Knowledge"));
+        assert_eq!(score_spotlight_match("xyz", "Notepad"), 0);
+    }
+}
+
+pub fn score_spotlight_match(query_lower: &str, text: &str) -> i32 {
+    if query_lower.is_empty() || text.trim().is_empty() {
+        return 0;
+    }
+    let hay = text.to_ascii_lowercase();
+    if hay == query_lower {
+        return 100;
+    }
+    if hay.starts_with(query_lower) {
+        return 85;
+    }
+    let spaced = format!(" {}", query_lower);
+    let dashed = format!("-{}", query_lower);
+    let under = format!("_{}", query_lower);
+    if hay.contains(&spaced) || hay.contains(&dashed) || hay.contains(&under) {
+        return 65;
+    }
+    if hay.contains(query_lower) {
+        return 45;
+    }
+    0
+}
+
+pub fn evaluate_spotlight_expression(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('=') {
+        trimmed = rest.trim();
+    }
+    if trimmed.is_empty() || trimmed.len() > 96 {
+        return None;
+    }
+
+    let mut has_digit = false;
+    let mut has_op = false;
+    for (idx, ch) in trimmed.chars().enumerate() {
+        if ch.is_ascii_digit() {
+            has_digit = true;
+        }
+        if matches!(ch, '+' | '-' | '*' | '/' | '%' | '^' | '(' | ')' | 'x' | 'X' | '×' | '÷')
+            && (idx > 0 || ch == '(')
+        {
+            has_op = true;
+        }
+    }
+    let lower_chk = trimmed.to_ascii_lowercase();
+    if lower_chk.contains("sqrt(") || lower_chk.contains("abs(") {
+        has_op = true;
+    }
+    if !has_digit || !has_op {
+        return None;
+    }
+
+    let replaced = trimmed.replace(',', ".").replace('×', "*").replace('÷', "/");
+    let chars: Vec<char> = replaced.chars().collect();
+    let mut clean = String::with_capacity(replaced.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if (c == 'x' || c == 'X') && i > 0 && i + 1 < chars.len() {
+            clean.push('*');
+        } else {
+            clean.push(c);
+        }
+    }
+
+    struct CalcParser {
+        bytes: Vec<char>,
+        pos: usize,
+    }
+    impl CalcParser {
+        fn skip_ws(&mut self) {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_whitespace() {
+                self.pos += 1;
+            }
+        }
+        fn parse_add_sub_entry(&mut self) -> Option<f64> {
+            let mut val = self.parse_mul_div()?;
+            loop {
+                self.skip_ws();
+                if self.pos >= self.bytes.len() {
+                    break;
+                }
+                let op = self.bytes[self.pos];
+                if op != '+' && op != '-' {
+                    break;
+                }
+                self.pos += 1;
+                let rhs = self.parse_mul_div()?;
+                val = if op == '+' { val + rhs } else { val - rhs };
+            }
+            Some(val)
+        }
+        fn parse_mul_div(&mut self) -> Option<f64> {
+            let mut val = self.parse_power()?;
+            loop {
+                self.skip_ws();
+                if self.pos >= self.bytes.len() {
+                    break;
+                }
+                let op = self.bytes[self.pos];
+                if op != '*' && op != '/' && op != '%' {
+                    break;
+                }
+                self.pos += 1;
+                let rhs = self.parse_power()?;
+                if op == '*' {
+                    val *= rhs;
+                } else if op == '/' {
+                    if rhs.abs() < 1e-15 {
+                        return None;
+                    }
+                    val /= rhs;
+                } else {
+                    if rhs.abs() < 1e-15 {
+                        return None;
+                    }
+                    val %= rhs;
+                }
+            }
+            Some(val)
+        }
+        fn parse_power(&mut self) -> Option<f64> {
+            let mut val = self.parse_unary()?;
+            self.skip_ws();
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == '^' {
+                self.pos += 1;
+                let exp = self.parse_power()?;
+                val = val.powf(exp);
+            }
+            Some(val)
+        }
+        fn parse_unary(&mut self) -> Option<f64> {
+            self.skip_ws();
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == '+' {
+                self.pos += 1;
+                return self.parse_unary();
+            }
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == '-' {
+                self.pos += 1;
+                return Some(-self.parse_unary()?);
+            }
+            self.parse_primary()
+        }
+        fn parse_primary(&mut self) -> Option<f64> {
+            self.skip_ws();
+            if self.pos >= self.bytes.len() {
+                return None;
+            }
+            if self.bytes[self.pos] == '(' {
+                self.pos += 1;
+                let v = self.parse_add_sub_entry()?;
+                self.skip_ws();
+                if self.pos >= self.bytes.len() || self.bytes[self.pos] != ')' {
+                    return None;
+                }
+                self.pos += 1;
+                return Some(v);
+            }
+            if self.bytes[self.pos].is_ascii_alphabetic() {
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+                    self.pos += 1;
+                }
+                let name: String = self.bytes[start..self.pos]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                self.skip_ws();
+                if name == "pi" {
+                    return Some(std::f64::consts::PI);
+                }
+                if self.pos >= self.bytes.len() || self.bytes[self.pos] != '(' {
+                    return None;
+                }
+                self.pos += 1;
+                let arg = self.parse_add_sub_entry()?;
+                self.skip_ws();
+                if self.pos >= self.bytes.len() || self.bytes[self.pos] != ')' {
+                    return None;
+                }
+                self.pos += 1;
+                return match name.as_str() {
+                    "sqrt" if arg >= 0.0 => Some(arg.sqrt()),
+                    "abs" => Some(arg.abs()),
+                    _ => None,
+                };
+            }
+            let start = self.pos;
+            let mut has_dot = false;
+            let mut has_digits = false;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if c.is_ascii_digit() {
+                    has_digits = true;
+                    self.pos += 1;
+                } else if c == '.' && !has_dot {
+                    has_dot = true;
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if !has_digits {
+                return None;
+            }
+            let num_str: String = self.bytes[start..self.pos].iter().collect();
+            let mut val: f64 = num_str.parse().ok()?;
+            self.skip_ws();
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == '%' {
+                let mut next = self.pos + 1;
+                while next < self.bytes.len() && self.bytes[next].is_whitespace() {
+                    next += 1;
+                }
+                if next >= self.bytes.len()
+                    || matches!(self.bytes[next], ')' | '+' | '-' | '*' | '/')
+                {
+                    self.pos += 1;
+                    val /= 100.0;
+                }
+            }
+            Some(val)
+        }
+    }
+
+    let mut parser = CalcParser {
+        bytes: clean.chars().collect(),
+        pos: 0,
+    };
+    let val = parser.parse_add_sub_entry()?;
+    parser.skip_ws();
+    if parser.pos < parser.bytes.len() || !val.is_finite() {
+        return None;
+    }
+    let rounded = (val * 1e10).round() / 1e10;
+    if (rounded - rounded.round()).abs() < 1e-9 && rounded.abs() < 1e15 {
+        Some(format!("{}", rounded.round() as i64))
+    } else {
+        let s = format!("{:.10}", rounded);
+        Some(s.trim_end_matches('0').trim_end_matches('.').to_string())
+    }
 }
 `,
     },
@@ -932,13 +1220,13 @@ mod tests {
       content: `use crate::render::d2d_context_menu::{ContextMenuEntry, TahoeContextMenuWindow};
 use crate::render::d2d_dock::D2dDockWindow;
 use crate::render::d2d_popovers::{
-    AppPickerWindow, DockTooltipWindow, MacDockStartMenuWindow,
+    AppPickerWindow, DockTooltipWindow, MacDockSpotlightWindow, MacDockStartMenuWindow,
 };
 use crate::render::d2d_settings::TahoeSettingsWindow;
 use crate::render::d2d_topbar::D2dTopBarWindow;
 use crate::settings::{DockItem, DockSettings, DockSettingsStore};
 use crate::win32::appbar::unregister_all_appbars_safe;
-use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
+use crate::win32::monitors::{enumerate_monitors, resolve_monitor_at_cursor, MonitorDescriptor};
 use crate::win32::system_services::{
     browse_executable_file, scan_installed_apps, sync_startup_registry, AppCandidate,
 };
@@ -958,6 +1246,7 @@ pub struct AppController {
     pub topbars: Vec<D2dTopBarWindow>,
     pub settings_window: Option<TahoeSettingsWindow>,
     pub start_menu_window: Option<MacDockStartMenuWindow>,
+    pub spotlight_window: Option<MacDockSpotlightWindow>,
     pub app_picker_window: Option<AppPickerWindow>,
     pub context_menu_window: Option<TahoeContextMenuWindow>,
     pub tooltip_window: Option<DockTooltipWindow>,
@@ -985,6 +1274,7 @@ pub fn init_controller(settings: DockSettings) {
             topbars: Vec::new(),
             settings_window: None,
             start_menu_window: None,
+            spotlight_window: None,
             app_picker_window: None,
             context_menu_window: None,
             tooltip_window: None,
@@ -1002,6 +1292,7 @@ pub fn shutdown_controller() {
         ctrl.tooltip_window = None;
         ctrl.context_menu_window = None;
         ctrl.start_menu_window = None;
+        ctrl.spotlight_window = None;
         ctrl.app_picker_window = None;
         ctrl.settings_window = None;
         ctrl.docks.clear();
@@ -1244,13 +1535,16 @@ pub fn on_settings_window_closed() {
 }
 
 pub fn toggle_start_menu_window(anchor_monitor: &MonitorDescriptor) {
-    let existing = CONTROLLER.with(|slot| {
-        slot.borrow_mut()
-            .as_mut()
-            .and_then(|ctrl| ctrl.start_menu_window.take())
+    let (existing_sm, existing_sp) = CONTROLLER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        match guard.as_mut() {
+            Some(ctrl) => (ctrl.start_menu_window.take(), ctrl.spotlight_window.take()),
+            None => (None, None),
+        }
     });
-    if existing.is_some() {
-        drop(existing);
+    drop(existing_sp);
+    if existing_sm.is_some() {
+        drop(existing_sm);
         return;
     }
 
@@ -1273,6 +1567,62 @@ pub fn on_start_menu_closed() {
             }
         }
     });
+}
+
+pub fn toggle_spotlight_window(anchor_monitor: Option<&MonitorDescriptor>) {
+    let (existing_sp, existing_sm) = CONTROLLER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        match guard.as_mut() {
+            Some(ctrl) => (ctrl.spotlight_window.take(), ctrl.start_menu_window.take()),
+            None => (None, None),
+        }
+    });
+    drop(existing_sm);
+    if existing_sp.is_some() {
+        drop(existing_sp);
+        return;
+    }
+
+    let monitor = anchor_monitor
+        .cloned()
+        .or_else(resolve_monitor_at_cursor)
+        .or_else(|| enumerate_monitors().into_iter().next());
+    let Some(monitor) = monitor else {
+        return;
+    };
+
+    let settings = current_settings();
+    let candidates = cached_app_candidates();
+    if let Ok(win) = MacDockSpotlightWindow::create(settings, monitor, candidates) {
+        CONTROLLER.with(|slot| {
+            if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                ctrl.spotlight_window = Some(win);
+            }
+        });
+    }
+}
+
+pub fn on_spotlight_closed() {
+    CONTROLLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(ctrl) = guard.as_mut() {
+                ctrl.spotlight_window = None;
+            }
+        }
+    });
+}
+
+pub fn toggle_hide_taskbar() {
+    update_settings(|s| {
+        s.hide_windows_taskbar = !s.hide_windows_taskbar;
+    });
+}
+
+pub fn restore_taskbar_emergency() {
+    update_settings(|s| {
+        s.hide_windows_taskbar = false;
+    });
+    restore_all_taskbars_safe();
 }
 
 pub fn open_app_picker_window() {

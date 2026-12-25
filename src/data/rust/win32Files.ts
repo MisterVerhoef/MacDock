@@ -430,12 +430,12 @@ pub fn is_fullscreen_window_on_monitor(topbar_hwnd: HWND, monitor: &MonitorDescr
       language: 'rust',
       summary: 'Multi-monitor detectie (3+ beeldschermen) met PerMonitorV2 DPI-opvraging',
       content: `use crate::dock_engine::ScreenRect;
-use windows::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, MONITORINFOF_PRIMARY};
 
 #[derive(Debug, Clone)]
 pub struct MonitorDescriptor {
@@ -459,6 +459,29 @@ pub fn enumerate_monitors() -> Vec<MonitorDescriptor> {
     }
     list.sort_by_key(|m| (m.bounds.left, m.bounds.top));
     list
+}
+
+pub fn resolve_monitor_at_cursor() -> Option<MonitorDescriptor> {
+    let monitors = enumerate_monitors();
+    if monitors.is_empty() {
+        return None;
+    }
+    let mut pt = POINT::default();
+    if unsafe { GetCursorPos(&mut pt).is_ok() } {
+        if let Some(found) = monitors.iter().find(|m| {
+            pt.x >= m.bounds.left
+                && pt.x < m.bounds.left + m.bounds.width
+                && pt.y >= m.bounds.top
+                && pt.y < m.bounds.top + m.bounds.height
+        }) {
+            return Some(found.clone());
+        }
+    }
+    monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first())
+        .cloned()
 }
 
 unsafe extern "system" fn monitor_enum_cb(
@@ -509,16 +532,23 @@ unsafe extern "system" fn monitor_enum_cb(
       path: 'src/win32/shell_launch.rs',
       language: 'rust',
       summary: 'Windows Shell-launcher, WIC HICON->Direct2D icon-extractor, Win-sneltoetsen, actieve app-naam en NL klok',
-      content: `use std::path::Path;
-use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::CloseHandle;
+      content: `use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use windows::core::{s, w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, FreeLibrary, BOOL, HANDLE};
 use windows::Win32::Graphics::Direct2D::{ID2D1Bitmap1, ID2D1DeviceContext};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -593,6 +623,83 @@ pub fn open_quick_settings() {
 
 pub fn open_notification_center() {
     send_win_chord(Some(VK_N));
+}
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn lock_workstation() {
+    unsafe {
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(proc) = GetProcAddress(user32, s!("LockWorkStation")) {
+                let func: unsafe extern "system" fn() -> BOOL = std::mem::transmute(proc);
+                let _ = func();
+            }
+        }
+    }
+}
+
+fn call_set_suspend_state(hibernate: bool) -> bool {
+    unsafe {
+        let Ok(powrprof) = LoadLibraryW(w!("powrprof.dll")) else {
+            return false;
+        };
+        let ok = if let Some(proc) = GetProcAddress(powrprof, s!("SetSuspendState")) {
+            let func: unsafe extern "system" fn(u8, u8, u8) -> u8 = std::mem::transmute(proc);
+            func(if hibernate { 1 } else { 0 }, 0, 0) != 0
+        } else {
+            false
+        };
+        let _ = FreeLibrary(powrprof);
+        ok
+    }
+}
+
+pub fn sleep_computer() {
+    let _ = call_set_suspend_state(false);
+}
+
+pub fn hibernate_computer() {
+    if !call_set_suspend_state(true) {
+        let _ = Command::new("shutdown.exe")
+            .args(["/h"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+}
+
+pub fn restart_computer() {
+    let _ = Command::new("shutdown.exe")
+        .args(["/r", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn shutdown_computer() {
+    let _ = Command::new("shutdown.exe")
+        .args(["/s", "/t", "0"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+pub fn copy_text_to_clipboard(text: &str) {
+    let wide = to_wide(text);
+    let byte_len = wide.len() * std::mem::size_of::<u16>();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let ptr = GlobalLock(hmem) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(hmem);
+                // CF_UNICODETEXT = 13
+                let _ = SetClipboardData(13, HANDLE(hmem.0));
+            }
+        }
+        let _ = CloseClipboard();
+    }
 }
 
 fn send_win_chord(second_key: Option<VIRTUAL_KEY>) {
@@ -1008,13 +1115,18 @@ pub fn sync_startup_registry(enabled: bool) -> bool {
 }
 
 pub fn enumerate_running_windows() -> Vec<RunningWindowInfo> {
+    let mut list = enumerate_all_open_windows();
+    let mut seen = HashSet::new();
+    list.retain(|w| seen.insert(w.exe_path.to_ascii_lowercase()));
+    list
+}
+
+pub fn enumerate_all_open_windows() -> Vec<RunningWindowInfo> {
     let mut list: Vec<RunningWindowInfo> = Vec::new();
     unsafe {
         let ptr = &mut list as *mut Vec<RunningWindowInfo>;
         let _ = EnumWindows(Some(enum_running_cb), LPARAM(ptr as isize));
     }
-    let mut seen = HashSet::new();
-    list.retain(|w| seen.insert(w.exe_path.to_ascii_lowercase()));
     list
 }
 

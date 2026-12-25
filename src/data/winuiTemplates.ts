@@ -150,6 +150,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
@@ -170,8 +171,20 @@ using Microsoft.Win32;
 using Drawing = System.Drawing;
 using WinForms = System.Windows.Forms;
 
+[assembly: AssemblyTitle("MacDock voor Windows 11")]
+[assembly: AssemblyProduct("MacDock")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyInformationalVersion("0.3.0")]
+
 namespace MacDock.Native
 {
+    public static class AppMetadata
+    {
+        public const string Version = "0.3.0";
+        public const string SingleInstanceMutexName = "Local\\\\MacDock_SingleInstance_Mutex_v1";
+        public const string ActivateMessageName = "MacDock_ActivateExistingInstance_v1";
+    }
     public enum DockItemKind
     {
         Win32Exe = 0,
@@ -845,42 +858,73 @@ ${seededPinsNativeCSharp}
     {
         private const int WM_HOTKEY = 0x0312;
         private const int HOTKEY_ID_RESTORE = 0x4D44;
+        private const int HOTKEY_ID_SPOTLIGHT = 0x4D45;
+        private const uint MOD_ALT = 0x0001;
         private const uint MOD_CONTROL = 0x0002;
         private const uint MOD_SHIFT = 0x0004;
+        private const uint MOD_NOREPEAT = 0x4000;
         private const uint VK_R = 0x52;
+        private const uint VK_SPACE = 0x20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
 
         private readonly Action _onRestoreHotkey;
+        private readonly Action _onSpotlightHotkey;
+        private readonly Action _onActivateExistingInstance;
+        private readonly uint _activateExistingMsg;
         private HwndSource _source;
-        private bool _registered;
+        private bool _registeredRestore;
+        private bool _registeredSpotlight;
 
-        public TaskbarHotkeyListener(Action onRestoreHotkey)
+        public TaskbarHotkeyListener(
+            Action onRestoreHotkey,
+            Action onSpotlightHotkey,
+            Action onActivateExistingInstance)
         {
             _onRestoreHotkey = onRestoreHotkey;
+            _onSpotlightHotkey = onSpotlightHotkey;
+            _onActivateExistingInstance = onActivateExistingInstance;
+            _activateExistingMsg = RegisterWindowMessage(AppMetadata.ActivateMessageName);
             try
             {
+                // Onzichtbaar top-level toolvenster ontvangt zowel WM_HOTKEY als HWND_BROADCAST single-instance signalen
                 HwndSourceParameters p = new HwndSourceParameters("MacDockHotkeySink");
-                p.ParentWindow = new IntPtr(-3); // HWND_MESSAGE
+                p.ParentWindow = IntPtr.Zero;
+                p.WindowStyle = 0;
+                p.ExtendedWindowStyle = WS_EX_TOOLWINDOW;
                 p.Width = 0;
                 p.Height = 0;
                 _source = new HwndSource(p);
                 _source.AddHook(WndProc);
-                _registered = RegisterHotKey(_source.Handle, HOTKEY_ID_RESTORE, MOD_CONTROL | MOD_SHIFT, VK_R);
+                _registeredRestore = RegisterHotKey(_source.Handle, HOTKEY_ID_RESTORE, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_R);
+                _registeredSpotlight = RegisterHotKey(_source.Handle, HOTKEY_ID_SPOTLIGHT, MOD_ALT | MOD_NOREPEAT, VK_SPACE);
             }
             catch
             {
-                _registered = false;
+                _registeredRestore = false;
+                _registeredSpotlight = false;
             }
         }
 
         private IntPtr WndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
-            if (msg == WM_HOTKEY && wParam.ToInt32() == HOTKEY_ID_RESTORE)
+            if (msg == WM_HOTKEY)
+            {
+                int id = wParam.ToInt32();
+                if (id == HOTKEY_ID_RESTORE)
+                {
+                    handled = true;
+                    if (_onRestoreHotkey != null) _onRestoreHotkey();
+                }
+                else if (id == HOTKEY_ID_SPOTLIGHT)
+                {
+                    handled = true;
+                    if (_onSpotlightHotkey != null) _onSpotlightHotkey();
+                }
+            }
+            else if (_activateExistingMsg != 0 && (uint)msg == _activateExistingMsg)
             {
                 handled = true;
-                if (_onRestoreHotkey != null)
-                {
-                    _onRestoreHotkey();
-                }
+                if (_onActivateExistingInstance != null) _onActivateExistingInstance();
             }
             return IntPtr.Zero;
         }
@@ -891,10 +935,15 @@ ${seededPinsNativeCSharp}
             {
                 if (_source != null)
                 {
-                    if (_registered)
+                    if (_registeredRestore)
                     {
                         UnregisterHotKey(_source.Handle, HOTKEY_ID_RESTORE);
-                        _registered = false;
+                        _registeredRestore = false;
+                    }
+                    if (_registeredSpotlight)
+                    {
+                        UnregisterHotKey(_source.Handle, HOTKEY_ID_SPOTLIGHT);
+                        _registeredSpotlight = false;
                     }
                     _source.RemoveHook(WndProc);
                     _source.Dispose();
@@ -912,6 +961,9 @@ ${seededPinsNativeCSharp}
 
         [DllImport("user32.dll")]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
     }
 
     public static class ShellInputHelper
@@ -966,10 +1018,22 @@ ${seededPinsNativeCSharp}
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo("rundll32.exe", "powrprof.dll,SetSuspendState 0,1,0");
-                psi.UseShellExecute = false;
-                psi.CreateNoWindow = true;
-                Process.Start(psi);
+                SetSuspendState(false, false, false);
+            }
+            catch { }
+        }
+
+        public static void HibernateComputer()
+        {
+            try
+            {
+                if (!SetSuspendState(true, false, false))
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo("shutdown.exe", "/h");
+                    psi.UseShellExecute = false;
+                    psi.CreateNoWindow = true;
+                    Process.Start(psi);
+                }
             }
             catch { }
         }
@@ -1015,6 +1079,13 @@ ${seededPinsNativeCSharp}
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool LockWorkStation();
+
+        [DllImport("powrprof.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.U1)]
+        private static extern bool SetSuspendState(
+            [MarshalAs(UnmanagedType.U1)] bool hibernate,
+            [MarshalAs(UnmanagedType.U1)] bool forceCritical,
+            [MarshalAs(UnmanagedType.U1)] bool disableWakeEvent);
     }
 
     public static class WindowsShellOverlayDetector
@@ -1361,6 +1432,7 @@ ${seededPinsNativeCSharp}
             "MacDock",
             "MacDock Instellingen",
             "MacDock Startmenu",
+            "MacDock Spotlight",
             "MacDock TopBar"
         };
 
@@ -1494,6 +1566,20 @@ ${seededPinsNativeCSharp}
                 }
             }
             return running;
+        }
+
+        public void FocusWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            try
+            {
+                if (IsIconic(hwnd))
+                {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            catch { }
         }
 
         public void ActivateOrToggleWindow(IntPtr hwnd)
@@ -1920,6 +2006,44 @@ ${seededPinsNativeCSharp}
             targetY = DockItemIdentity.ClampInt(targetY, minY, maxY);
 
             SetWindowPos(menuHwnd, HWND_TOPMOST, targetX, targetY, 0, 0, SWP_NOSIZE);
+        }
+
+        public MonitorDescriptor ResolveMonitorAtCursor()
+        {
+            List<MonitorDescriptor> monitors = GetMonitors();
+            if (monitors.Count == 0)
+            {
+                return ResolveTargetMonitor("Primary");
+            }
+            try
+            {
+                Drawing.Point pt = WinForms.Cursor.Position;
+                foreach (MonitorDescriptor m in monitors)
+                {
+                    if (pt.X >= m.BoundsLeftPx && pt.X < m.BoundsLeftPx + m.BoundsWidthPx &&
+                        pt.Y >= m.BoundsTopPx && pt.Y < m.BoundsTopPx + m.BoundsHeightPx)
+                    {
+                        return m;
+                    }
+                }
+            }
+            catch { }
+            return ResolveTargetMonitor("Primary");
+        }
+
+        public void PositionSpotlightOnMonitor(IntPtr hwnd, MonitorDescriptor monitor, double widthDip)
+        {
+            if (hwnd == IntPtr.Zero || monitor == null) return;
+            double dpiFactor = monitor.DpiScalePercent / 100.0;
+            int winWidthPx = (int)Math.Round(widthDip * dpiFactor);
+            int targetX = monitor.WorkLeftPx + (monitor.WorkWidthPx - winWidthPx) / 2;
+            int targetY = monitor.WorkTopPx + (int)Math.Round(monitor.WorkHeightPx * 0.16);
+            int minX = monitor.WorkLeftPx + (int)Math.Round(16.0 * dpiFactor);
+            int maxX = Math.Max(minX, monitor.WorkLeftPx + monitor.WorkWidthPx - winWidthPx - (int)Math.Round(16.0 * dpiFactor));
+            int minY = monitor.WorkTopPx + (int)Math.Round(40.0 * dpiFactor);
+            targetX = DockItemIdentity.ClampInt(targetX, minX, maxX);
+            targetY = Math.Max(minY, targetY);
+            SetWindowPos(hwnd, HWND_TOPMOST, targetX, targetY, 0, 0, SWP_NOSIZE);
         }
 
         private static int GetScreenDpiPercent(WinForms.Screen screen)
@@ -2836,6 +2960,20 @@ ${seededPinsNativeCSharp}
             titleText.Foreground = fgPrimary;
             titleText.VerticalAlignment = VerticalAlignment.Center;
             titleLeft.Children.Add(titleText);
+
+            Border verBadge = new Border();
+            verBadge.CornerRadius = new CornerRadius(5);
+            verBadge.Padding = new Thickness(6, 2, 6, 2);
+            verBadge.Margin = new Thickness(8, 0, 0, 0);
+            verBadge.VerticalAlignment = VerticalAlignment.Center;
+            verBadge.Background = new SolidColorBrush(dark ? Color.FromArgb(30, 56, 189, 248) : Color.FromArgb(26, 2, 132, 199));
+            TextBlock verText = new TextBlock();
+            verText.Text = "v" + AppMetadata.Version;
+            verText.FontSize = 10.5;
+            verText.FontWeight = FontWeights.SemiBold;
+            verText.Foreground = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(3, 105, 161));
+            verBadge.Child = verText;
+            titleLeft.Children.Add(verBadge);
 
             Grid.SetColumn(titleLeft, 0);
             titleGrid.Children.Add(titleLeft);
@@ -5766,7 +5904,7 @@ ${seededPinsNativeCSharp}
             powerBtn = CreateIconActionButton(
                 PowerGlyphData,
                 15,
-                "Energie-opties (Slaapstand, Opnieuw opstarten, Afsluiten)",
+                "Energie-opties (Slaapstand, Sluimerstand, Opnieuw opstarten, Afsluiten)",
                 dark,
                 fgMuted,
                 fgPrimary,
@@ -6402,6 +6540,15 @@ ${seededPinsNativeCSharp}
             };
             powerMenu.Items.Add(sleepItem);
 
+            MenuItem hibernateItem = new MenuItem();
+            hibernateItem.Header = "Sluimerstand";
+            hibernateItem.Click += delegate
+            {
+                CloseGracefully();
+                ShellInputHelper.HibernateComputer();
+            };
+            powerMenu.Items.Add(hibernateItem);
+
             powerMenu.Items.Add(new Separator());
 
             MenuItem restartItem = new MenuItem();
@@ -6549,6 +6696,991 @@ ${seededPinsNativeCSharp}
         private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
     }
 
+    public static class SpotlightCalculator
+    {
+        public static bool TryEvaluate(string rawInput, out string formattedResult)
+        {
+            formattedResult = null;
+            if (string.IsNullOrWhiteSpace(rawInput)) return false;
+
+            string trimmed = rawInput.Trim();
+            if (trimmed.StartsWith("="))
+            {
+                trimmed = trimmed.Substring(1).Trim();
+            }
+            if (trimmed.Length == 0 || trimmed.Length > 96) return false;
+
+            // Vereis een operator, haakjes of wiskundefunctie zodat losse jaartallen (zoals "2026") als zoekopdracht werken
+            bool hasOperator = false;
+            bool hasDigit = false;
+            for (int i = 0; i < trimmed.Length; i++)
+            {
+                char ch = trimmed[i];
+                if (ch >= '0' && ch <= '9') hasDigit = true;
+                if (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '%' || ch == '^' || ch == '(' || ch == ')' || ch == 'x' || ch == 'X' || ch == '×' || ch == '÷')
+                {
+                    if (i > 0 || ch == '(') hasOperator = true;
+                }
+            }
+            string lowerCheck = trimmed.ToLowerInvariant();
+            if (lowerCheck.Contains("sqrt(") || lowerCheck.Contains("abs(")) hasOperator = true;
+            if (!hasDigit || !hasOperator) return false;
+
+            string normalized = trimmed
+                .Replace(',', '.')
+                .Replace('×', '*')
+                .Replace('÷', '/');
+
+            // Vervang 'x'/'X' alleen wanneer het tussen getallen/haakjes staat als vermenigvuldiging
+            StringBuilder clean = new StringBuilder(normalized.Length);
+            for (int i = 0; i < normalized.Length; i++)
+            {
+                char c = normalized[i];
+                if ((c == 'x' || c == 'X') && i > 0 && i + 1 < normalized.Length)
+                {
+                    clean.Append('*');
+                }
+                else
+                {
+                    clean.Append(c);
+                }
+            }
+
+            Parser parser = new Parser(clean.ToString());
+            double value;
+            if (!parser.TryParseExpression(out value) || !parser.IsAtEnd()) return false;
+            if (double.IsNaN(value) || double.IsInfinity(value)) return false;
+
+            double rounded = Math.Round(value, 10);
+            if (Math.Abs(rounded - Math.Round(rounded)) < 1e-9 && Math.Abs(rounded) < 1e15)
+            {
+                formattedResult = ((long)Math.Round(rounded)).ToString(CultureInfo.InvariantCulture);
+            }
+            else
+            {
+                formattedResult = rounded.ToString("G12", CultureInfo.InvariantCulture);
+            }
+            return true;
+        }
+
+        private sealed class Parser
+        {
+            private readonly string _text;
+            private int _pos;
+
+            public Parser(string text)
+            {
+                _text = text;
+                _pos = 0;
+            }
+
+            public bool IsAtEnd()
+            {
+                SkipWs();
+                return _pos >= _text.Length;
+            }
+
+            public bool TryParseExpression(out double result)
+            {
+                return TryParseAddSub(out result);
+            }
+
+            private void SkipWs()
+            {
+                while (_pos < _text.Length && char.IsWhiteSpace(_text[_pos])) _pos++;
+            }
+
+            private bool TryParseAddSub(out double result)
+            {
+                if (!TryParseMulDiv(out result)) return false;
+                while (true)
+                {
+                    SkipWs();
+                    if (_pos >= _text.Length) break;
+                    char op = _text[_pos];
+                    if (op != '+' && op != '-') break;
+                    _pos++;
+                    double rhs;
+                    if (!TryParseMulDiv(out rhs)) return false;
+                    result = op == '+' ? (result + rhs) : (result - rhs);
+                }
+                return true;
+            }
+
+            private bool TryParseMulDiv(out double result)
+            {
+                if (!TryParsePower(out result)) return false;
+                while (true)
+                {
+                    SkipWs();
+                    if (_pos >= _text.Length) break;
+                    char op = _text[_pos];
+                    if (op != '*' && op != '/' && op != '%') break;
+                    _pos++;
+                    double rhs;
+                    if (!TryParsePower(out rhs)) return false;
+                    if (op == '*') result = result * rhs;
+                    else if (op == '/')
+                    {
+                        if (Math.Abs(rhs) < 1e-15) return false;
+                        result = result / rhs;
+                    }
+                    else
+                    {
+                        if (Math.Abs(rhs) < 1e-15) return false;
+                        result = result % rhs;
+                    }
+                }
+                return true;
+            }
+
+            private bool TryParsePower(out double result)
+            {
+                if (!TryParseUnary(out result)) return false;
+                SkipWs();
+                if (_pos < _text.Length && _text[_pos] == '^')
+                {
+                    _pos++;
+                    double exp;
+                    if (!TryParsePower(out exp)) return false;
+                    result = Math.Pow(result, exp);
+                }
+                return true;
+            }
+
+            private bool TryParseUnary(out double result)
+            {
+                SkipWs();
+                if (_pos < _text.Length && _text[_pos] == '+')
+                {
+                    _pos++;
+                    return TryParseUnary(out result);
+                }
+                if (_pos < _text.Length && _text[_pos] == '-')
+                {
+                    _pos++;
+                    if (!TryParseUnary(out result)) return false;
+                    result = -result;
+                    return true;
+                }
+                return TryParsePrimary(out result);
+            }
+
+            private bool TryParsePrimary(out double result)
+            {
+                result = 0;
+                SkipWs();
+                if (_pos >= _text.Length) return false;
+
+                if (_text[_pos] == '(')
+                {
+                    _pos++;
+                    if (!TryParseAddSub(out result)) return false;
+                    SkipWs();
+                    if (_pos >= _text.Length || _text[_pos] != ')') return false;
+                    _pos++;
+                    return true;
+                }
+
+                if (char.IsLetter(_text[_pos]))
+                {
+                    int start = _pos;
+                    while (_pos < _text.Length && char.IsLetter(_text[_pos])) _pos++;
+                    string fn = _text.Substring(start, _pos - start).ToLowerInvariant();
+                    SkipWs();
+                    if (fn == "pi") { result = Math.PI; return true; }
+                    if (_pos >= _text.Length || _text[_pos] != '(') return false;
+                    _pos++;
+                    double arg;
+                    if (!TryParseAddSub(out arg)) return false;
+                    SkipWs();
+                    if (_pos >= _text.Length || _text[_pos] != ')') return false;
+                    _pos++;
+                    if (fn == "sqrt") { if (arg < 0) return false; result = Math.Sqrt(arg); return true; }
+                    if (fn == "abs") { result = Math.Abs(arg); return true; }
+                    return false;
+                }
+
+                int numStart = _pos;
+                bool hasDot = false;
+                bool hasDigits = false;
+                while (_pos < _text.Length)
+                {
+                    char c = _text[_pos];
+                    if (c >= '0' && c <= '9') { hasDigits = true; _pos++; }
+                    else if (c == '.' && !hasDot) { hasDot = true; _pos++; }
+                    else break;
+                }
+                if (!hasDigits) return false;
+                string numStr = _text.Substring(numStart, _pos - numStart);
+                if (!double.TryParse(numStr, NumberStyles.Float, CultureInfo.InvariantCulture, out result)) return false;
+
+                // Optioneel percentage-teken achter getal (bijv. 15% -> 0.15)
+                SkipWs();
+                if (_pos < _text.Length && _text[_pos] == '%')
+                {
+                    int next = _pos + 1;
+                    while (next < _text.Length && char.IsWhiteSpace(_text[next])) next++;
+                    if (next >= _text.Length || _text[next] == ')' || _text[next] == '+' || _text[next] == '-' || _text[next] == '*' || _text[next] == '/')
+                    {
+                        _pos++;
+                        result = result / 100.0;
+                    }
+                }
+                return true;
+            }
+        }
+    }
+
+    public sealed class MacDockSpotlightWindow : Window
+    {
+        private const int GWL_EXSTYLE = -20;
+        private const int WS_EX_TOOLWINDOW = 0x00000080;
+        private const double SpotlightWidthDip = 660.0;
+
+        private sealed class SpotlightEntry
+        {
+            public string KindBadge;
+            public Color BadgeColor;
+            public string Title;
+            public string Subtitle;
+            public string IconPath;
+            public Action Execute;
+        }
+
+        private readonly DockSettings _settings;
+        private readonly MonitorDescriptor _monitor;
+        private readonly MonitorService _monitorService;
+        private readonly IconExtractor _iconExtractor;
+        private readonly RunningApplicationService _runningService = new RunningApplicationService();
+        private readonly List<AppCandidate> _installedApps;
+        private readonly List<RunningWindowInfo> _openWindows;
+        private readonly Action _onOpenSettings;
+        private readonly Action _onToggleHideTaskbar;
+        private readonly Action _onRestoreTaskbarNow;
+        private readonly Action _onOpenWindowsSearch;
+
+        private readonly TextBox _searchBox;
+        private readonly TextBlock _placeholderText;
+        private readonly StackPanel _resultsPanel;
+        private readonly TextBlock _statusText;
+        private readonly List<SpotlightEntry> _currentEntries = new List<SpotlightEntry>();
+        private readonly List<Border> _rowBorders = new List<Border>();
+
+        private int _selectedIndex = 0;
+        private bool _closingGracefully = false;
+        private bool _suppressDeactivateClose = false;
+
+        public MacDockSpotlightWindow(
+            DockSettings settings,
+            MonitorDescriptor monitor,
+            MonitorService monitorService,
+            IconExtractor iconExtractor,
+            List<AppCandidate> installedApps,
+            Action onOpenSettings,
+            Action onToggleHideTaskbar,
+            Action onRestoreTaskbarNow,
+            Action onOpenWindowsSearch)
+        {
+            _settings = settings;
+            _monitor = monitor;
+            _monitorService = monitorService;
+            _iconExtractor = iconExtractor;
+            _installedApps = installedApps ?? new List<AppCandidate>();
+            _openWindows = _runningService.GetOpenWindows();
+            _onOpenSettings = onOpenSettings;
+            _onToggleHideTaskbar = onToggleHideTaskbar;
+            _onRestoreTaskbarNow = onRestoreTaskbarNow;
+            _onOpenWindowsSearch = onOpenWindowsSearch;
+
+            bool dark = _settings.DarkMode;
+
+            Title = "MacDock Spotlight";
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            Topmost = true;
+            ShowInTaskbar = false;
+            ResizeMode = ResizeMode.NoResize;
+            SizeToContent = SizeToContent.Height;
+            Width = SpotlightWidthDip + 36.0;
+            FontFamily = new FontFamily("Segoe UI");
+
+            Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 249, 255) : Color.FromRgb(15, 23, 42));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromArgb(175, 203, 213, 225) : Color.FromArgb(170, 71, 85, 105));
+            Brush hairline = new SolidColorBrush(dark ? Color.FromArgb(38, 255, 255, 255) : Color.FromArgb(30, 15, 23, 42));
+
+            Border shadowHost = new Border();
+            shadowHost.Padding = new Thickness(18, 14, 18, 22);
+
+            Border glassShell = new Border();
+            glassShell.Width = SpotlightWidthDip;
+            glassShell.CornerRadius = new CornerRadius(20);
+            glassShell.BorderThickness = new Thickness(1.25);
+            glassShell.SnapsToDevicePixels = true;
+
+            LinearGradientBrush bgBrush = new LinearGradientBrush();
+            bgBrush.StartPoint = new Point(0, 0);
+            bgBrush.EndPoint = new Point(0.25, 1);
+            if (dark)
+            {
+                bgBrush.GradientStops.Add(new GradientStop(Color.FromArgb(242, 16, 24, 42), 0.0));
+                bgBrush.GradientStops.Add(new GradientStop(Color.FromArgb(244, 10, 15, 29), 0.65));
+                bgBrush.GradientStops.Add(new GradientStop(Color.FromArgb(246, 13, 20, 38), 1.0));
+            }
+            else
+            {
+                bgBrush.GradientStops.Add(new GradientStop(Color.FromArgb(246, 250, 252, 255), 0.0));
+                bgBrush.GradientStops.Add(new GradientStop(Color.FromArgb(244, 240, 246, 253), 1.0));
+            }
+            glassShell.Background = bgBrush;
+
+            LinearGradientBrush rimBrush = new LinearGradientBrush();
+            rimBrush.StartPoint = new Point(0, 0);
+            rimBrush.EndPoint = new Point(1, 1);
+            rimBrush.GradientStops.Add(new GradientStop(dark ? Color.FromArgb(145, 255, 255, 255) : Color.FromArgb(220, 255, 255, 255), 0.0));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(120, 125, 211, 252), 0.35));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(95, 232, 121, 249), 0.72));
+            rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(110, 103, 232, 249), 1.0));
+            glassShell.BorderBrush = rimBrush;
+
+            glassShell.Effect = new DropShadowEffect
+            {
+                Color = Color.FromRgb(4, 12, 32),
+                BlurRadius = 38,
+                ShadowDepth = 14,
+                Direction = 270,
+                Opacity = dark ? 0.68 : 0.32
+            };
+
+            Grid mainGrid = new Grid();
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // Fresnel top light beam
+            Border topSpecular = new Border();
+            topSpecular.Height = 1;
+            topSpecular.VerticalAlignment = VerticalAlignment.Top;
+            topSpecular.IsHitTestVisible = false;
+            LinearGradientBrush specBrush = new LinearGradientBrush();
+            specBrush.StartPoint = new Point(0, 0);
+            specBrush.EndPoint = new Point(1, 0);
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.0));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)135 : (byte)230, 255, 255, 255), 0.30));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)110 : (byte)190, 125, 211, 252), 0.70));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
+            topSpecular.Background = specBrush;
+            Grid.SetRowSpan(topSpecular, 3);
+            mainGrid.Children.Add(topSpecular);
+
+            // Row 0: Search bar
+            Border searchHeader = new Border();
+            searchHeader.Padding = new Thickness(18, 14, 16, 14);
+            searchHeader.BorderBrush = hairline;
+            searchHeader.BorderThickness = new Thickness(0, 0, 0, 1);
+
+            Grid searchRow = new Grid();
+            searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            System.Windows.Shapes.Path searchIcon = new System.Windows.Shapes.Path();
+            searchIcon.Width = 20;
+            searchIcon.Height = 20;
+            searchIcon.Stretch = Stretch.Uniform;
+            searchIcon.Fill = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199));
+            searchIcon.VerticalAlignment = VerticalAlignment.Center;
+            searchIcon.Margin = new Thickness(0, 0, 14, 0);
+            searchIcon.Data = Geometry.Parse("M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z");
+            Grid.SetColumn(searchIcon, 0);
+            searchRow.Children.Add(searchIcon);
+
+            Grid inputOverlay = new Grid();
+            inputOverlay.VerticalAlignment = VerticalAlignment.Center;
+
+            _placeholderText = new TextBlock();
+            _placeholderText.Text = "Zoek open vensters, apps, berekeningen (bijv. 128 * 4.5) of acties...";
+            _placeholderText.FontSize = 16.5;
+            _placeholderText.Foreground = fgMuted;
+            _placeholderText.VerticalAlignment = VerticalAlignment.Center;
+            _placeholderText.IsHitTestVisible = false;
+            inputOverlay.Children.Add(_placeholderText);
+
+            _searchBox = new TextBox();
+            _searchBox.FontSize = 17.5;
+            _searchBox.FontWeight = FontWeights.Normal;
+            _searchBox.Foreground = fgPrimary;
+            _searchBox.CaretBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+            _searchBox.Background = Brushes.Transparent;
+            _searchBox.BorderThickness = new Thickness(0);
+            _searchBox.VerticalContentAlignment = VerticalAlignment.Center;
+            _searchBox.TextChanged += delegate
+            {
+                _placeholderText.Visibility = string.IsNullOrEmpty(_searchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                _selectedIndex = 0;
+                RebuildResults();
+            };
+            inputOverlay.Children.Add(_searchBox);
+
+            Grid.SetColumn(inputOverlay, 1);
+            searchRow.Children.Add(inputOverlay);
+
+            Border shortcutChip = new Border();
+            shortcutChip.CornerRadius = new CornerRadius(6);
+            shortcutChip.Padding = new Thickness(8, 3, 8, 3);
+            shortcutChip.Margin = new Thickness(10, 0, 0, 0);
+            shortcutChip.VerticalAlignment = VerticalAlignment.Center;
+            shortcutChip.Background = new SolidColorBrush(dark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(18, 15, 23, 42));
+            TextBlock chipText = new TextBlock();
+            chipText.Text = "Alt+Space";
+            chipText.FontSize = 11;
+            chipText.FontWeight = FontWeights.SemiBold;
+            chipText.Foreground = fgMuted;
+            shortcutChip.Child = chipText;
+            Grid.SetColumn(shortcutChip, 2);
+            searchRow.Children.Add(shortcutChip);
+
+            searchHeader.Child = searchRow;
+            Grid.SetRow(searchHeader, 0);
+            mainGrid.Children.Add(searchHeader);
+
+            // Row 1: Results list
+            _resultsPanel = new StackPanel();
+            _resultsPanel.Margin = new Thickness(10, 8, 10, 8);
+            Grid.SetRow(_resultsPanel, 1);
+            mainGrid.Children.Add(_resultsPanel);
+
+            // Row 2: Footer hints + version
+            Border footer = new Border();
+            footer.Padding = new Thickness(16, 8, 16, 10);
+            footer.BorderBrush = hairline;
+            footer.BorderThickness = new Thickness(0, 1, 0, 0);
+
+            Grid footerGrid = new Grid();
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            _statusText = new TextBlock();
+            _statusText.Text = "↑↓ Navigeren   •   Enter Openen / Kopiëren   •   Esc Sluiten";
+            _statusText.FontSize = 11;
+            _statusText.Foreground = fgMuted;
+            Grid.SetColumn(_statusText, 0);
+            footerGrid.Children.Add(_statusText);
+
+            TextBlock verLabel = new TextBlock();
+            verLabel.Text = "MacDock v" + AppMetadata.Version;
+            verLabel.FontSize = 11;
+            verLabel.FontWeight = FontWeights.SemiBold;
+            verLabel.Foreground = fgMuted;
+            Grid.SetColumn(verLabel, 1);
+            footerGrid.Children.Add(verLabel);
+
+            footer.Child = footerGrid;
+            Grid.SetRow(footer, 2);
+            mainGrid.Children.Add(footer);
+
+            glassShell.Child = mainGrid;
+            shadowHost.Child = glassShell;
+            Content = shadowHost;
+
+            PreviewKeyDown += OnSpotlightPreviewKeyDown;
+            Deactivated += delegate
+            {
+                if (!_suppressDeactivateClose) CloseGracefully();
+            };
+
+            SourceInitialized += delegate
+            {
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                SetWindowLong(hwnd, GWL_EXSTYLE, ex | WS_EX_TOOLWINDOW);
+                _monitorService.PositionSpotlightOnMonitor(hwnd, _monitor, Width);
+            };
+
+            Loaded += delegate
+            {
+                RebuildResults();
+                IntPtr hwnd = new WindowInteropHelper(this).Handle;
+                _monitorService.PositionSpotlightOnMonitor(hwnd, _monitor, Width);
+                Activate();
+                _searchBox.Focus();
+            };
+        }
+
+        public void CloseGracefully()
+        {
+            if (_closingGracefully) return;
+            _closingGracefully = true;
+            try { Close(); } catch { }
+        }
+
+        private void OnSpotlightPreviewKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CloseGracefully();
+                return;
+            }
+            if (e.Key == Key.Down || (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Shift) == 0))
+            {
+                if (_currentEntries.Count > 0)
+                {
+                    e.Handled = true;
+                    _selectedIndex = (_selectedIndex + 1) % _currentEntries.Count;
+                    UpdateSelectionHighlight();
+                }
+                return;
+            }
+            if (e.Key == Key.Up || (e.Key == Key.Tab && (Keyboard.Modifiers & ModifierKeys.Shift) != 0))
+            {
+                if (_currentEntries.Count > 0)
+                {
+                    e.Handled = true;
+                    _selectedIndex = (_selectedIndex - 1 + _currentEntries.Count) % _currentEntries.Count;
+                    UpdateSelectionHighlight();
+                }
+                return;
+            }
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                ExecuteSelected();
+            }
+        }
+
+        private void ExecuteSelected()
+        {
+            if (_selectedIndex < 0 || _selectedIndex >= _currentEntries.Count) return;
+            SpotlightEntry entry = _currentEntries[_selectedIndex];
+            if (entry != null && entry.Execute != null)
+            {
+                entry.Execute();
+            }
+        }
+
+        private static int ScoreQueryMatch(string queryLower, string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return 0;
+            string hay = text.ToLowerInvariant();
+            if (hay == queryLower) return 100;
+            if (hay.StartsWith(queryLower)) return 85;
+            if (hay.Contains(" " + queryLower) || hay.Contains("-" + queryLower) || hay.Contains("_" + queryLower)) return 65;
+            if (hay.Contains(queryLower)) return 45;
+            return 0;
+        }
+
+        private void RebuildResults()
+        {
+            _currentEntries.Clear();
+            _rowBorders.Clear();
+            _resultsPanel.Children.Clear();
+
+            string rawQuery = (_searchBox.Text ?? string.Empty).Trim();
+            string q = rawQuery.ToLowerInvariant();
+
+            // 1. Live Inline Rekenmachine
+            string calcAnswer;
+            if (SpotlightCalculator.TryEvaluate(rawQuery, out calcAnswer))
+            {
+                string capturedAnswer = calcAnswer;
+                _currentEntries.Add(new SpotlightEntry
+                {
+                    KindBadge = "REKENMACHINE",
+                    BadgeColor = Color.FromRgb(56, 189, 248),
+                    Title = "= " + capturedAnswer,
+                    Subtitle = rawQuery + "   •   Druk op Enter om resultaat te kopiëren",
+                    IconPath = null,
+                    Execute = delegate
+                    {
+                        try { Clipboard.SetText(capturedAnswer); } catch { }
+                        CloseGracefully();
+                    }
+                });
+            }
+
+            // 2. Open Vensters (snel schakelen tussen meerdere vensters van dezelfde app)
+            List<KeyValuePair<int, RunningWindowInfo>> matchedWindows = new List<KeyValuePair<int, RunningWindowInfo>>();
+            foreach (RunningWindowInfo win in _openWindows)
+            {
+                if (string.IsNullOrEmpty(q))
+                {
+                    matchedWindows.Add(new KeyValuePair<int, RunningWindowInfo>(win.IsForeground ? 50 : 60, win));
+                }
+                else
+                {
+                    int s1 = ScoreQueryMatch(q, win.WindowTitle);
+                    int s2 = ScoreQueryMatch(q, win.AppName);
+                    int best = Math.Max(s1, s2);
+                    if (best > 0)
+                    {
+                        matchedWindows.Add(new KeyValuePair<int, RunningWindowInfo>(best, win));
+                    }
+                }
+            }
+            matchedWindows.Sort(delegate(KeyValuePair<int, RunningWindowInfo> a, KeyValuePair<int, RunningWindowInfo> b)
+            {
+                return b.Key.CompareTo(a.Key);
+            });
+            int maxWinResults = string.IsNullOrEmpty(q) ? 5 : 4;
+            for (int i = 0; i < matchedWindows.Count && i < maxWinResults; i++)
+            {
+                RunningWindowInfo capturedWin = matchedWindows[i].Value;
+                string sub = capturedWin.AppName;
+                if (capturedWin.IsMinimized) sub = sub + "  •  Geminimaliseerd";
+                _currentEntries.Add(new SpotlightEntry
+                {
+                    KindBadge = "OPEN VENSTER",
+                    BadgeColor = Color.FromRgb(52, 211, 153),
+                    Title = capturedWin.WindowTitle,
+                    Subtitle = sub,
+                    IconPath = capturedWin.ExecutablePath,
+                    Execute = delegate
+                    {
+                        CloseGracefully();
+                        _runningService.FocusWindow(capturedWin.Hwnd);
+                    }
+                });
+            }
+
+            // 3. Vastgezette & Geïnstalleerde Apps
+            if (!string.IsNullOrEmpty(q) || _currentEntries.Count < 7)
+            {
+                HashSet<string> seenApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                List<KeyValuePair<int, SpotlightEntry>> matchedApps = new List<KeyValuePair<int, SpotlightEntry>>();
+
+                foreach (DockItem pinned in _settings.PinnedItems)
+                {
+                    string key = DockItemIdentity.NormalizePath(pinned.TargetPath);
+                    if (string.IsNullOrWhiteSpace(key) || !seenApps.Add(key)) continue;
+                    int score = string.IsNullOrEmpty(q) ? 40 : ScoreQueryMatch(q, pinned.DisplayName);
+                    if (score <= 0) continue;
+                    DockItem capturedItem = pinned;
+                    matchedApps.Add(new KeyValuePair<int, SpotlightEntry>(score + 10, new SpotlightEntry
+                    {
+                        KindBadge = "DOCK APP",
+                        BadgeColor = Color.FromRgb(96, 165, 250),
+                        Title = capturedItem.DisplayName,
+                        Subtitle = "Vastgezet in MacDock",
+                        IconPath = capturedItem.TargetPath,
+                        Execute = delegate
+                        {
+                            CloseGracefully();
+                            LaunchPathSafe(capturedItem.TargetPath, capturedItem.Arguments, capturedItem.WorkingDirectory);
+                        }
+                    }));
+                }
+
+                if (!string.IsNullOrEmpty(q))
+                {
+                    foreach (AppCandidate app in _installedApps)
+                    {
+                        string key = DockItemIdentity.NormalizePath(app.TargetPath);
+                        if (!string.IsNullOrWhiteSpace(key) && !seenApps.Add(key)) continue;
+                        int score = ScoreQueryMatch(q, app.DisplayName);
+                        if (score <= 0) continue;
+                        AppCandidate capturedApp = app;
+                        matchedApps.Add(new KeyValuePair<int, SpotlightEntry>(score, new SpotlightEntry
+                        {
+                            KindBadge = capturedApp.IsSystemApp ? "SYSTEEM APP" : "APP",
+                            BadgeColor = Color.FromRgb(129, 140, 248),
+                            Title = capturedApp.DisplayName,
+                            Subtitle = capturedApp.SourceLabel,
+                            IconPath = capturedApp.TargetPath,
+                            Execute = delegate
+                            {
+                                CloseGracefully();
+                                LaunchPathSafe(
+                                    !string.IsNullOrWhiteSpace(capturedApp.SourcePath) ? capturedApp.SourcePath : capturedApp.TargetPath,
+                                    capturedApp.Arguments,
+                                    capturedApp.WorkingDirectory);
+                            }
+                        }));
+                    }
+                }
+
+                matchedApps.Sort(delegate(KeyValuePair<int, SpotlightEntry> a, KeyValuePair<int, SpotlightEntry> b)
+                {
+                    return b.Key.CompareTo(a.Key);
+                });
+                int maxApps = string.IsNullOrEmpty(q) ? 3 : 4;
+                for (int i = 0; i < matchedApps.Count && i < maxApps; i++)
+                {
+                    _currentEntries.Add(matchedApps[i].Value);
+                }
+            }
+
+            // 4. Snelle Systeemacties (Sluimerstand, Slaapstand, Vergrendelen, Instellingen, Taakbalk, enz.)
+            List<SpotlightEntry> systemCommands = BuildQuickSystemCommands(q);
+            for (int i = 0; i < systemCommands.Count && _currentEntries.Count < 9; i++)
+            {
+                _currentEntries.Add(systemCommands[i]);
+            }
+
+            bool dark = _settings.DarkMode;
+            Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 249, 255) : Color.FromRgb(15, 23, 42));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromArgb(170, 203, 213, 225) : Color.FromArgb(165, 71, 85, 105));
+
+            if (_currentEntries.Count == 0)
+            {
+                TextBlock empty = new TextBlock();
+                empty.Text = "Geen overeenkomende vensters, apps of systeemacties gevonden.";
+                empty.FontSize = 13;
+                empty.Foreground = fgMuted;
+                empty.Margin = new Thickness(12, 16, 12, 16);
+                _resultsPanel.Children.Add(empty);
+                return;
+            }
+
+            if (_selectedIndex >= _currentEntries.Count) _selectedIndex = 0;
+
+            for (int i = 0; i < _currentEntries.Count; i++)
+            {
+                int idx = i;
+                SpotlightEntry entry = _currentEntries[i];
+
+                Border row = new Border();
+                row.CornerRadius = new CornerRadius(11);
+                row.Padding = new Thickness(12, 8, 12, 8);
+                row.Margin = new Thickness(0, 1, 0, 1);
+                row.Cursor = Cursors.Hand;
+
+                Grid rowGrid = new Grid();
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                // Compact icon or badge square
+                Border iconBox = new Border();
+                iconBox.Width = 30;
+                iconBox.Height = 30;
+                iconBox.CornerRadius = new CornerRadius(8);
+                iconBox.Margin = new Thickness(0, 0, 12, 0);
+                iconBox.VerticalAlignment = VerticalAlignment.Center;
+                iconBox.Background = new SolidColorBrush(Color.FromArgb(dark ? (byte)36 : (byte)28, entry.BadgeColor.R, entry.BadgeColor.G, entry.BadgeColor.B));
+
+                ImageSource iconImg = null;
+                if (!string.IsNullOrWhiteSpace(entry.IconPath))
+                {
+                    try { iconImg = _iconExtractor.ExtractIcon(entry.IconPath); } catch { }
+                }
+                if (iconImg != null)
+                {
+                    Image img = new Image();
+                    img.Source = iconImg;
+                    img.Width = 22;
+                    img.Height = 22;
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                    iconBox.Child = img;
+                }
+                else
+                {
+                    TextBlock glyph = new TextBlock();
+                    glyph.Text = entry.KindBadge == "REKENMACHINE" ? "=" : (entry.KindBadge == "SYSTEEM" ? "⌘" : "●");
+                    glyph.FontSize = 14;
+                    glyph.FontWeight = FontWeights.Bold;
+                    glyph.Foreground = new SolidColorBrush(entry.BadgeColor);
+                    glyph.HorizontalAlignment = HorizontalAlignment.Center;
+                    glyph.VerticalAlignment = VerticalAlignment.Center;
+                    iconBox.Child = glyph;
+                }
+                Grid.SetColumn(iconBox, 0);
+                rowGrid.Children.Add(iconBox);
+
+                StackPanel textCol = new StackPanel();
+                textCol.VerticalAlignment = VerticalAlignment.Center;
+                TextBlock titleBlock = new TextBlock();
+                titleBlock.Text = entry.Title;
+                titleBlock.FontSize = 13.5;
+                titleBlock.FontWeight = FontWeights.SemiBold;
+                titleBlock.Foreground = fgPrimary;
+                titleBlock.TextTrimming = TextTrimming.CharacterEllipsis;
+                textCol.Children.Add(titleBlock);
+
+                TextBlock subBlock = new TextBlock();
+                subBlock.Text = entry.Subtitle;
+                subBlock.FontSize = 11.2;
+                subBlock.Foreground = fgMuted;
+                subBlock.TextTrimming = TextTrimming.CharacterEllipsis;
+                textCol.Children.Add(subBlock);
+
+                Grid.SetColumn(textCol, 1);
+                rowGrid.Children.Add(textCol);
+
+                Border badge = new Border();
+                badge.CornerRadius = new CornerRadius(5);
+                badge.Padding = new Thickness(7, 2.5, 7, 2.5);
+                badge.Margin = new Thickness(10, 0, 0, 0);
+                badge.VerticalAlignment = VerticalAlignment.Center;
+                badge.Background = new SolidColorBrush(Color.FromArgb(dark ? (byte)42 : (byte)28, entry.BadgeColor.R, entry.BadgeColor.G, entry.BadgeColor.B));
+                TextBlock badgeTxt = new TextBlock();
+                badgeTxt.Text = entry.KindBadge;
+                badgeTxt.FontSize = 9.5;
+                badgeTxt.FontWeight = FontWeights.Bold;
+                badgeTxt.Foreground = new SolidColorBrush(entry.BadgeColor);
+                badge.Child = badgeTxt;
+                Grid.SetColumn(badge, 2);
+                rowGrid.Children.Add(badge);
+
+                row.Child = rowGrid;
+                row.MouseEnter += delegate
+                {
+                    _selectedIndex = idx;
+                    UpdateSelectionHighlight();
+                };
+                row.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    _selectedIndex = idx;
+                    ExecuteSelected();
+                };
+
+                _rowBorders.Add(row);
+                _resultsPanel.Children.Add(row);
+            }
+
+            UpdateSelectionHighlight();
+        }
+
+        private List<SpotlightEntry> BuildQuickSystemCommands(string q)
+        {
+            List<SpotlightEntry> result = new List<SpotlightEntry>();
+            if (string.IsNullOrEmpty(q)) return result;
+
+            Action<string, string, string, Action> maybeAdd = delegate(string title, string subtitle, string keywords, Action action)
+            {
+                if (ScoreQueryMatch(q, title) > 0 || ScoreQueryMatch(q, keywords) > 0)
+                {
+                    result.Add(new SpotlightEntry
+                    {
+                        KindBadge = "SYSTEEM",
+                        BadgeColor = Color.FromRgb(232, 121, 249),
+                        Title = title,
+                        Subtitle = subtitle,
+                        IconPath = null,
+                        Execute = action
+                    });
+                }
+            };
+
+            maybeAdd("Sluimerstand", "Pc in sluimerstand zetten (Hibernate)", "sluimerstand hibernate energie power", delegate
+            {
+                CloseGracefully();
+                ShellInputHelper.HibernateComputer();
+            });
+            maybeAdd("Slaapstand", "Pc in slaapstand zetten (Sleep)", "slaapstand sleep energie power", delegate
+            {
+                CloseGracefully();
+                ShellInputHelper.SleepComputer();
+            });
+            maybeAdd("Scherm vergrendelen", "Windows-sessie vergrendelen (Win+L)", "vergrendelen lock screen", delegate
+            {
+                CloseGracefully();
+                ShellInputHelper.LockWorkstation();
+            });
+            maybeAdd("MacDock Instellingen", "Tahoe Liquid Glass instellingen openen", "instellingen settings configuratie thema", delegate
+            {
+                CloseGracefully();
+                if (_onOpenSettings != null) _onOpenSettings();
+            });
+            maybeAdd("Windows-taakbalk tonen / verbergen", "Schakel de Windows 11-taakbalk in of uit", "taakbalk taskbar toggle verbergen tonen", delegate
+            {
+                CloseGracefully();
+                if (_onToggleHideTaskbar != null) _onToggleHideTaskbar();
+            });
+            maybeAdd("Windows-taakbalk nu herstellen", "Noodherstel voor de originele taakbalk (Ctrl+Shift+R)", "herstel restore taakbalk taskbar", delegate
+            {
+                CloseGracefully();
+                if (_onRestoreTaskbarNow != null) _onRestoreTaskbarNow();
+            });
+            maybeAdd("Prullenbak openen", "Windows Prullenbak verkennen", "prullenbak trash recycle bin", delegate
+            {
+                CloseGracefully();
+                LaunchPathSafe("shell:RecycleBinFolder", null, null);
+            });
+            maybeAdd("Windows Zoeken (Win+S)", "Standaard Windows 11 Zoeken openen", "windows zoeken search", delegate
+            {
+                CloseGracefully();
+                if (_onOpenWindowsSearch != null) _onOpenWindowsSearch();
+            });
+            maybeAdd("Opnieuw opstarten...", "Windows opnieuw opstarten (met bevestiging)", "opnieuw opstarten restart reboot herstarten", delegate
+            {
+                _suppressDeactivateClose = true;
+                MessageBoxResult res = MessageBox.Show(
+                    "Weet je zeker dat je Windows opnieuw wilt opstarten?",
+                    "MacDock - Opnieuw opstarten",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Question);
+                _suppressDeactivateClose = false;
+                if (res == MessageBoxResult.Yes)
+                {
+                    CloseGracefully();
+                    ShellInputHelper.RestartComputer();
+                }
+            });
+            maybeAdd("Afsluiten...", "De pc uitschakelen (met bevestiging)", "afsluiten shutdown uitschakelen power off", delegate
+            {
+                _suppressDeactivateClose = true;
+                MessageBoxResult res = MessageBox.Show(
+                    "Weet je zeker dat je de pc wilt afsluiten?",
+                    "MacDock - Afsluiten",
+                    MessageBoxButton.YesNo,
+                    MessageBoxImage.Warning);
+                _suppressDeactivateClose = false;
+                if (res == MessageBoxResult.Yes)
+                {
+                    CloseGracefully();
+                    ShellInputHelper.ShutdownComputer();
+                }
+            });
+
+            return result;
+        }
+
+        private void UpdateSelectionHighlight()
+        {
+            bool dark = _settings.DarkMode;
+            Brush selectedBg = new SolidColorBrush(dark ? Color.FromArgb(62, 56, 189, 248) : Color.FromArgb(40, 2, 132, 199));
+            Brush selectedRim = new SolidColorBrush(dark ? Color.FromArgb(115, 125, 211, 252) : Color.FromArgb(110, 2, 132, 199));
+
+            for (int i = 0; i < _rowBorders.Count; i++)
+            {
+                bool sel = i == _selectedIndex;
+                _rowBorders[i].Background = sel ? selectedBg : Brushes.Transparent;
+                _rowBorders[i].BorderThickness = new Thickness(1);
+                _rowBorders[i].BorderBrush = sel ? selectedRim : Brushes.Transparent;
+            }
+        }
+
+        private static void LaunchPathSafe(string targetPath, string arguments, string workingDirectory)
+        {
+            if (string.IsNullOrWhiteSpace(targetPath)) return;
+            try
+            {
+                string expanded = Environment.ExpandEnvironmentVariables(targetPath);
+                ProcessStartInfo psi = new ProcessStartInfo(expanded);
+                psi.UseShellExecute = true;
+                if (!string.IsNullOrWhiteSpace(arguments) && !expanded.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                {
+                    psi.Arguments = arguments;
+                }
+                if (!string.IsNullOrWhiteSpace(workingDirectory) && Directory.Exists(workingDirectory))
+                {
+                    psi.WorkingDirectory = workingDirectory;
+                }
+                Process.Start(psi);
+            }
+            catch { }
+        }
+
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hwnd, int index);
+
+        [DllImport("user32.dll")]
+        private static extern int SetWindowLong(IntPtr hwnd, int index, int newStyle);
+    }
+
     public sealed class TopMenuBarWindow : Window
     {
         public const double TopBarHeightDip = 30.0;
@@ -6586,6 +7718,7 @@ ${seededPinsNativeCSharp}
         private readonly RunningApplicationService _runningService = new RunningApplicationService();
         private readonly Action _onOpenSettings;
         private readonly Action _onOpenAppPicker;
+        private readonly Action _onToggleSpotlight;
         private readonly Action _onToggleHideTaskbar;
         private readonly Action _onRestoreTaskbarNow;
         private readonly Action _onExitApp;
@@ -6615,6 +7748,7 @@ ${seededPinsNativeCSharp}
             MonitorService monitorService,
             Action onOpenSettings,
             Action onOpenAppPicker,
+            Action onToggleSpotlight,
             Action onToggleHideTaskbar,
             Action onRestoreTaskbarNow,
             Action onExitApp,
@@ -6625,6 +7759,7 @@ ${seededPinsNativeCSharp}
             _monitorService = monitorService;
             _onOpenSettings = onOpenSettings;
             _onOpenAppPicker = onOpenAppPicker;
+            _onToggleSpotlight = onToggleSpotlight;
             _onToggleHideTaskbar = onToggleHideTaskbar;
             _onRestoreTaskbarNow = onRestoreTaskbarNow;
             _onExitApp = onExitApp;
@@ -7249,6 +8384,17 @@ ${seededPinsNativeCSharp}
         {
             ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
 
+            MenuItem versionHeader = new MenuItem();
+            versionHeader.Header = "MacDock v" + AppMetadata.Version;
+            versionHeader.IsEnabled = false;
+            menu.Items.Add(versionHeader);
+            menu.Items.Add(new Separator());
+
+            MenuItem spotlightItem = new MenuItem();
+            spotlightItem.Header = "Spotlight zoeken (Alt+Space)";
+            spotlightItem.Click += delegate { if (_onToggleSpotlight != null) _onToggleSpotlight(); };
+            menu.Items.Add(spotlightItem);
+
             MenuItem settingsItem = new MenuItem();
             settingsItem.Header = "MacDock Instellingen...";
             settingsItem.Click += delegate { _onOpenSettings(); };
@@ -7412,6 +8558,7 @@ ${seededPinsNativeCSharp}
         private readonly Action _onOpenSettings;
         private readonly Action<MainWindow> _onToggleStartMenu;
         private readonly Action _onOpenWindowsStart;
+        private readonly Action<MainWindow> _onToggleSpotlight;
         private readonly Action _onOpenWindowsSearch;
 
         private readonly Border _dockSurface;
@@ -7458,6 +8605,7 @@ ${seededPinsNativeCSharp}
             Action onOpenSettings,
             Action<MainWindow> onToggleStartMenu,
             Action onOpenWindowsStart,
+            Action<MainWindow> onToggleSpotlight,
             Action onOpenWindowsSearch)
         {
             _settings = settings;
@@ -7471,6 +8619,7 @@ ${seededPinsNativeCSharp}
             _onOpenSettings = onOpenSettings;
             _onToggleStartMenu = onToggleStartMenu;
             _onOpenWindowsStart = onOpenWindowsStart;
+            _onToggleSpotlight = onToggleSpotlight;
             _onOpenWindowsSearch = onOpenWindowsSearch;
 
             Title = "MacDock";
@@ -8061,14 +9210,32 @@ ${seededPinsNativeCSharp}
                 _magnifiableButtons.Add(startTile);
 
                 Border searchTile = CreateSystemActionTile(
-                    "Windows Zoeken (Win+S)",
+                    "MacDock Spotlight (Alt+Space) — Rechtermuisklik: Windows Zoeken",
                     CreateSearchIconVisual(_settings.IconSize),
                     false,
                     delegate
                     {
-                        if (_onOpenWindowsSearch != null) _onOpenWindowsSearch();
+                        if (_onToggleSpotlight != null) _onToggleSpotlight(this);
+                        else if (_onOpenWindowsSearch != null) _onOpenWindowsSearch();
                         else ShellInputHelper.OpenWindowsSearch();
                     });
+                ContextMenu searchCtx = new ContextMenu();
+                MenuItem openSpotlightItem = new MenuItem();
+                openSpotlightItem.Header = "MacDock Spotlight openen (Alt+Space)";
+                openSpotlightItem.Click += delegate
+                {
+                    if (_onToggleSpotlight != null) _onToggleSpotlight(this);
+                };
+                searchCtx.Items.Add(openSpotlightItem);
+                MenuItem openWinSearchItem = new MenuItem();
+                openWinSearchItem.Header = "Windows Zoeken openen (Win+S)";
+                openWinSearchItem.Click += delegate
+                {
+                    if (_onOpenWindowsSearch != null) _onOpenWindowsSearch();
+                    else ShellInputHelper.OpenWindowsSearch();
+                };
+                searchCtx.Items.Add(openWinSearchItem);
+                searchTile.ContextMenu = searchCtx;
                 _dockItemsPanel.Children.Add(searchTile);
                 _magnifiableButtons.Add(searchTile);
 
@@ -9183,7 +10350,6 @@ ${seededPinsNativeCSharp}
 
     public sealed class MacDockApp : Application
     {
-        private Mutex _singleInstanceMutex;
         private WinForms.NotifyIcon _trayIcon;
         private readonly DockSettingsStore _store = new DockSettingsStore();
         private readonly DockOrderService _orderService = new DockOrderService();
@@ -9196,6 +10362,7 @@ ${seededPinsNativeCSharp}
         private DockSettings _settings = new DockSettings();
         private List<AppCandidate> _cachedInstalledApps;
         private MacDockStartMenuWindow _startMenuWindow;
+        private MacDockSpotlightWindow _spotlightWindow;
         private AppPickerWindow _appPickerWindow;
         private NativeSettingsWindow _settingsWindow;
         private TaskbarHotkeyListener _hotkeyListener;
@@ -9214,14 +10381,6 @@ ${seededPinsNativeCSharp}
         {
             base.OnStartup(e);
 
-            bool createdNew;
-            _singleInstanceMutex = new Mutex(true, "MacDock_SingleInstance_Mutex", out createdNew);
-            if (!createdNew)
-            {
-                Shutdown();
-                return;
-            }
-
             _settings = _store.LoadOrCreateDefault();
             _settings.StartWithWindows = StartupRegistryService.IsEnabled();
 
@@ -9231,7 +10390,10 @@ ${seededPinsNativeCSharp}
             SystemEvents.DisplaySettingsChanged += OnDisplayOrPowerChanged;
             SystemEvents.PowerModeChanged += OnPowerModeChanged;
 
-            _hotkeyListener = new TaskbarHotkeyListener(RestoreTaskbarEmergency);
+            _hotkeyListener = new TaskbarHotkeyListener(
+                RestoreTaskbarEmergency,
+                delegate { ToggleSpotlight(null); },
+                OpenSettingsWindow);
             TaskbarController.SetTaskbarHidden(_settings.HideWindowsTaskbar);
 
             _taskbarWatchdogTimer = new DispatcherTimer();
@@ -9358,6 +10520,37 @@ ${seededPinsNativeCSharp}
                 _settings.StartMenuFavoriteKeys.Add(candidate.CanonicalKey);
             }
             _store.Save(_settings);
+        }
+
+        public void ToggleSpotlight(MainWindow sourceDock)
+        {
+            if (_spotlightWindow != null)
+            {
+                _spotlightWindow.CloseGracefully();
+                return;
+            }
+            if (_startMenuWindow != null)
+            {
+                _startMenuWindow.CloseGracefully();
+            }
+
+            MonitorDescriptor monitor = sourceDock != null
+                ? _monitorService.ResolveTargetMonitor(sourceDock.TargetMonitorDeviceName)
+                : _monitorService.ResolveMonitorAtCursor();
+
+            List<AppCandidate> candidates = GetCachedInstalledApps(false);
+            _spotlightWindow = new MacDockSpotlightWindow(
+                _settings,
+                monitor,
+                _monitorService,
+                _iconExtractor,
+                candidates,
+                OpenSettingsWindow,
+                ToggleHideTaskbarFromMenu,
+                RestoreTaskbarEmergency,
+                delegate { TriggerWindowsShellOverlay(ShellInputHelper.OpenWindowsSearch); });
+            _spotlightWindow.Closed += delegate { _spotlightWindow = null; };
+            _spotlightWindow.Show();
         }
 
         public void ToggleStartMenuForDock(MainWindow dockWindow)
@@ -9669,6 +10862,7 @@ ${seededPinsNativeCSharp}
                     _monitorService,
                     OpenSettingsWindow,
                     OpenAppPicker,
+                    delegate { ToggleSpotlight(null); },
                     ToggleHideTaskbarFromMenu,
                     RestoreTaskbarEmergency,
                     delegate { Shutdown(); },
@@ -9683,6 +10877,10 @@ ${seededPinsNativeCSharp}
             if (_startMenuWindow != null)
             {
                 _startMenuWindow.CloseGracefully();
+            }
+            if (_spotlightWindow != null)
+            {
+                _spotlightWindow.CloseGracefully();
             }
             SyncTopBarWindows();
 
@@ -9708,6 +10906,7 @@ ${seededPinsNativeCSharp}
                     OpenSettingsWindow,
                     ToggleStartMenuForDock,
                     delegate { TriggerWindowsShellOverlay(ShellInputHelper.OpenStartMenu); },
+                    ToggleSpotlight,
                     delegate { TriggerWindowsShellOverlay(ShellInputHelper.OpenWindowsSearch); });
                 _dockWindows.Add(win);
                 win.Show();
@@ -9718,7 +10917,7 @@ ${seededPinsNativeCSharp}
         {
             _trayIcon = new WinForms.NotifyIcon();
             _trayIcon.Icon = Drawing.SystemIcons.Application;
-            _trayIcon.Text = "MacDock voor Windows 11";
+            _trayIcon.Text = "MacDock voor Windows 11 v" + AppMetadata.Version;
             _trayIcon.Visible = true;
             _trayIcon.DoubleClick += delegate(object s, EventArgs args)
             {
@@ -9732,6 +10931,14 @@ ${seededPinsNativeCSharp}
             if (_trayIcon == null) return;
 
             WinForms.ContextMenuStrip menu = new WinForms.ContextMenuStrip();
+            WinForms.ToolStripMenuItem verItem = new WinForms.ToolStripMenuItem("MacDock v" + AppMetadata.Version);
+            verItem.Enabled = false;
+            menu.Items.Add(verItem);
+            menu.Items.Add(new WinForms.ToolStripSeparator());
+            menu.Items.Add("Spotlight zoeken (Alt+Space)", null, delegate(object s, EventArgs args)
+            {
+                ToggleSpotlight(null);
+            });
             menu.Items.Add("MacDock tonen", null, delegate(object s, EventArgs args)
             {
                 foreach (MainWindow win in _dockWindows) win.BringToFrontAndPosition();
@@ -9843,6 +11050,7 @@ ${seededPinsNativeCSharp}
             TaskbarController.RestoreAllTaskbarsSafe();
 
             if (_startMenuWindow != null) _startMenuWindow.CloseGracefully();
+            if (_spotlightWindow != null) _spotlightWindow.CloseGracefully();
             if (_appPickerWindow != null) _appPickerWindow.Close();
             if (_settingsWindow != null) _settingsWindow.Close();
 
@@ -9867,20 +11075,47 @@ ${seededPinsNativeCSharp}
                 _trayIcon.Visible = false;
                 _trayIcon.Dispose();
             }
-            if (_singleInstanceMutex != null)
-            {
-                _singleInstanceMutex.ReleaseMutex();
-                _singleInstanceMutex.Dispose();
-            }
             base.OnExit(e);
         }
     }
 
     public static class Program
     {
+        private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
+
         [STAThread]
         public static void Main()
         {
+            bool createdNew = false;
+            Mutex singleInstanceMutex = null;
+            try
+            {
+                singleInstanceMutex = new Mutex(true, AppMetadata.SingleInstanceMutexName, out createdNew);
+            }
+            catch
+            {
+                createdNew = false;
+            }
+
+            if (!createdNew)
+            {
+                // Activeer het al draaiende MacDock-exemplaar zonder taakbalk of AppBar aan te raken
+                try
+                {
+                    uint msg = RegisterWindowMessage(AppMetadata.ActivateMessageName);
+                    if (msg != 0)
+                    {
+                        PostMessage(HWND_BROADCAST, msg, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+                catch { }
+                if (singleInstanceMutex != null)
+                {
+                    singleInstanceMutex.Dispose();
+                }
+                return;
+            }
+
             try
             {
                 MacDockApp app = new MacDockApp();
@@ -9890,8 +11125,19 @@ ${seededPinsNativeCSharp}
             {
                 TopMenuBarWindow.UnregisterAllAppBarsSafe();
                 TaskbarController.RestoreAllTaskbarsSafe();
+                if (singleInstanceMutex != null)
+                {
+                    try { singleInstanceMutex.ReleaseMutex(); } catch { }
+                    singleInstanceMutex.Dispose();
+                }
             }
         }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint RegisterWindowMessage(string lpString);
+
+        [DllImport("user32.dll")]
+        private static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     }
 }
 `,
