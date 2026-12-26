@@ -232,16 +232,23 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
     'MacDockNative.cs must include floating MacDockStartMenuWindow with Favorieten/Geïnstalleerd/Systeem tabs, Sluimerstand power option, and automatic shell-overlay ducking',
   );
   assert.ok(
-    nativeCs.content.includes('AssemblyVersion("0.3.0.0")') &&
-      nativeCs.content.includes('AssemblyInformationalVersion("0.3.0")') &&
+    nativeCs.content.includes('AssemblyVersion("0.4.0.0")') &&
+      nativeCs.content.includes('AssemblyInformationalVersion("0.4.0")') &&
       nativeCs.content.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
       nativeCs.content.includes('MacDock_ActivateExistingInstance_v1') &&
       nativeCs.content.includes('HOTKEY_ID_SPOTLIGHT') &&
       nativeCs.content.includes('class SpotlightCalculator') &&
       nativeCs.content.includes('class MacDockSpotlightWindow') &&
       nativeCs.content.includes('PositionSpotlightOnMonitor') &&
-      nativeCs.content.includes('ToggleSpotlight'),
-    'MacDockNative.cs must include v0.3.0 assembly metadata, shared single-instance mutex, and Alt+Space MacDockSpotlightWindow with inline calculator',
+      nativeCs.content.includes('ToggleSpotlight') &&
+      nativeCs.content.includes('class UpdateService') &&
+      nativeCs.content.includes('IsAllowedGitHubUrl') &&
+      nativeCs.content.includes('SHA256SUMS.txt') &&
+      nativeCs.content.includes('class MacDockUpdateWindow') &&
+      nativeCs.content.includes('CheckForUpdatesOnStartup') &&
+      nativeCs.content.includes('DismissedUpdateVersion') &&
+      nativeCs.content.includes('--after-update'),
+    'MacDockNative.cs must include v0.4.0 metadata, single-instance guard, Spotlight, and SHA-256 verified in-app auto-updater with Liquid Glass update dialog',
   );
   assert.equal(
     nativeCs.content.includes('_iconExtractor.ExtractIcon(') ||
@@ -301,6 +308,7 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
     'src/main.rs',
     'src/settings.rs',
     'src/dock_engine.rs',
+    'src/updater.rs',
     'src/state.rs',
     'src/win32/mod.rs',
     'src/win32/appbar.rs',
@@ -394,22 +402,31 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
   const dockEngineRs = rustFiles.find((f) => f.path === 'src/dock_engine.rs')!.content;
   const systemServicesRs = rustFiles.find((f) => f.path === 'src/win32/system_services.rs')!.content;
   const manifestXml = rustFiles.find((f) => f.path === 'assets/app.manifest')!.content;
+  const updaterRs = rustFiles.find((f) => f.path === 'src/updater.rs')!.content;
   assert.ok(
-    cargoToml.includes('version = "0.3.0"') &&
+    cargoToml.includes('version = "0.4.0"') &&
       cargoToml.includes('Win32_System_DataExchange') &&
       cargoToml.includes('Win32_System_Memory') &&
-      manifestXml.includes('version="0.3.0.0"') &&
+      cargoToml.includes('Win32_Networking_WinHttp') &&
+      manifestXml.includes('version="0.4.0.0"') &&
       mainRs.includes('pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");') &&
       mainRs.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
       mainRs.includes('MacDock_ActivateExistingInstance_v1') &&
+      mainRs.includes('--after-update') &&
       dockEngineRs.includes('evaluate_spotlight_expression') &&
       dockEngineRs.includes('score_spotlight_match') &&
+      updaterRs.includes('sha256_hex') &&
+      updaterRs.includes('is_allowed_github_url') &&
+      updaterRs.includes('parse_sha256sums') &&
+      updaterRs.includes('download_verify_and_stage_update') &&
       systemServicesRs.includes('enumerate_all_open_windows') &&
       shellLaunchRs.includes('copy_text_to_clipboard') &&
       d2dDock.includes('HOTKEY_SPOTLIGHT') &&
       d2dDock.includes('toggle_spotlight_window') &&
-      d2dPopovers.includes('MacDockSpotlightWindow'),
-    'Rust project must include v0.3.0 metadata, shared single-instance mutex, Alt+Space MacDockSpotlightWindow, inline calculator, and multi-window switcher',
+      d2dDock.includes('WM_APP_UPDATE_EVENT') &&
+      d2dPopovers.includes('MacDockSpotlightWindow') &&
+      d2dPopovers.includes('TahoeUpdateWindow'),
+    'Rust project must include v0.4.0 metadata, single-instance guard, Spotlight, and SHA-256 verified WinHTTP auto-updater with TahoeUpdateWindow',
   );
   assert.ok(
     d2dSettings.includes('TahoeSettingsWindow') &&

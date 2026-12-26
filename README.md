@@ -4,15 +4,16 @@
 
 This repository contains:
 1. **Interactive Web Configurator & Exporter** (`React` + `Vite` + `TypeScript`) — preview dock presets, customize appearance, simulate multi-monitor setups, and download ready-to-run Windows 11 packages.
-2. **Native C# Windows 11 Executable (`MacDock.exe`, v0.3.0)** — zero-SDK standalone `.NET Framework 4.8` WPF + Win32 implementation.
-3. **Pure Rust Windows 11 Executable (`MacDock-Rust.exe`, v0.3.0)** — native Raw Win32 + Direct2D + DirectComposition Tahoe Liquid Glass implementation with feature parity and shared settings compatibility.
+2. **Native C# Windows 11 Executable (`MacDock.exe`, v0.4.0)** — zero-SDK standalone `.NET Framework 4.8` WPF + Win32 implementation.
+3. **Pure Rust Windows 11 Executable (`MacDock-Rust.exe`, v0.4.0)** — native Raw Win32 + Direct2D + DirectComposition Tahoe Liquid Glass implementation with feature parity and shared settings compatibility.
 4. **Automated GitHub Actions Builds** — automatically compiles and publishes both `MacDock.exe` and `MacDock-Rust.exe` on every push.
 
 ---
 
 ## Key Features
 
-- **MacDock Spotlight (`Alt+Space`)**: Floating Tahoe Liquid Glass quick launcher across both C# and Rust builds—switch between individual open app windows by title, launch installed or pinned apps, calculate math expressions inline (press `Enter` to copy), and trigger quick system actions (`Sluimerstand`, `Slaapstand`, `Vergrendelen`, `Instellingen`, taskbar toggle/restore). Left-click the Dock Search icon for Spotlight, or right-click for Windows Search (`Win+S`).
+- **In-App Auto-Updater with Release Info**: Automatically checks GitHub Releases on startup (toggleable), shows a clickable `Update vX.Y.Z` badge in the top menu bar plus a floating Tahoe Liquid Glass update dialog with scrollable release notes, verifies every downloaded `.exe` against `SHA256SUMS.txt` over HTTPS, and atomically updates and relaunches MacDock.
+- **MacDock Spotlight (`Alt+Space`)**: Floating Tahoe Liquid Glass quick launcher across both C# and Rust builds—switch between individual open app windows by title, launch installed or pinned apps, calculate math expressions inline (press `Enter` to copy), and trigger quick system actions (`Sluimerstand`, `Slaapstand`, `Vergrendelen`, `Instellingen`, `Controleren op updates`, taskbar toggle/restore). Left-click the Dock Search icon for Spotlight, or right-click for Windows Search (`Win+S`).
 - **Liquid Glass Dock**: Translucent optical glass (`liquid-glass`, `frosted`, `solid`), tint presets, corner radius, edge offset, icon spacing, padding, running-app indicators, and smooth hover magnification.
 - **Native Windows AppBar Top Menu Bar**: Registers via `SHAppBarMessage` (`ABE_TOP`) so maximized app windows snap cleanly below the top bar without overlapping.
 - **Fullscreen Game & Video Auto-Hide**: Automatically hides the top bar on the affected monitor when a fullscreen game or video runs, without shifting background maximized windows.

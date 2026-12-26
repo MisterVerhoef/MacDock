@@ -53,6 +53,7 @@ jobs:
             /out:"dist-csharp\MacDock.exe" `
             /r:"$fw\System.dll" `
             /r:"$fw\System.Core.dll" `
+            /r:"$fw\System.Xml.dll" `
             /r:"$fw\System.Drawing.dll" `
             /r:"$fw\System.Windows.Forms.dll" `
             /r:"$fw\System.Xaml.dll" `
@@ -102,10 +103,14 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
+      - name: Generate Cargo.lock for cache
+        working-directory: .ci-export/rust
+        run: cargo generate-lockfile
+
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: .ci-export/rust
+          workspaces: ".ci-export/rust -> target"
 
       - name: Run Rust unit tests
         working-directory: .ci-export/rust
@@ -162,12 +167,22 @@ jobs:
         run: |
           SHORT_SHA="${GITHUB_SHA::7}"
           BUILD_TIME="$(date -u '+%Y-%m-%d %H:%M UTC')"
+          APP_VER="$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md 2>/dev/null | sed 's/^## v//' || true)"
+          if [[ -z "${APP_VER}" ]]; then
+            APP_VER="0.4.0"
+          fi
+          NOTES="$(awk -v ver="## v${APP_VER}" '
+            $0 == ver { in_sec = 1; next }
+            in_sec && /^## / { exit }
+            in_sec { print }
+          ' CHANGELOG.md 2>/dev/null || true)"
+
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
-            TITLE="MacDock voor Windows 11 (${TAG})"
+            TITLE="MacDock ${TAG} voor Windows 11"
           else
             TAG="latest"
-            TITLE="MacDock voor Windows 11 — Nieuwste build (${SHORT_SHA})"
+            TITLE="MacDock v${APP_VER} voor Windows 11 — Nieuwste build (${SHORT_SHA})"
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -f latest "${GITHUB_SHA}"
@@ -178,14 +193,20 @@ jobs:
           echo "title=${TITLE}" >> "${GITHUB_OUTPUT}"
           {
             echo "body<<EOF"
-            echo "Automatisch gebouwde Windows 11 executables voor commit \`${SHORT_SHA}\` (${BUILD_TIME})."
+            echo "<!-- macdock-version: ${APP_VER} -->"
+            echo "Automatisch gebouwde Windows 11 executables voor **MacDock v${APP_VER}** (commit \`${SHORT_SHA}\`, ${BUILD_TIME})."
             echo ""
+            if [[ -n "${NOTES}" ]]; then
+              echo "### Wat is nieuw in v${APP_VER}"
+              echo "${NOTES}"
+              echo ""
+            fi
             echo "### Directe downloads"
             echo "- **\`MacDock.exe\`** — Volledige C# Windows 11 versie (hoofdversie, geen installatie of SDK nodig)."
             echo "- **\`MacDock-CSharp-Windows11.zip\`** — C# \`MacDock.exe\` inclusief \`Herstel-Windows-Taakbalk.bat\`."
             echo "- **\`MacDock-Rust.exe\`** — Pure Rust (Raw Win32 + Direct2D + DirectComposition) build."
             echo "- **\`MacDock-Rust-Windows11.zip\`** — Rust \`MacDock-Rust.exe\` inclusief noodherstelscript."
-            echo "- **\`SHA256SUMS.txt\`** — Controlesommen voor alle bestanden."
+            echo "- **\`SHA256SUMS.txt\`** — Controlesommen voor automatische integriteitscontrole."
             echo "EOF"
           } >> "${GITHUB_OUTPUT}"
 

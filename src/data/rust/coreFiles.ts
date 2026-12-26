@@ -76,9 +76,9 @@ De instellingen zijn 1-op-1 compatibel met de C#-versie via \`%LocalAppData%\\Ma
       summary: 'Cargo manifest met windows-rs (Win32/Direct2D/DirectWrite/DirectComposition/DWM/WIC), serde en release-optimalisatie',
       content: `[package]
 name = "macdock"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "MacDock voor Windows 11 — Puur Rust (Raw Win32 + Direct2D + DirectComposition + Liquid Glass + Spotlight)"
+description = "MacDock voor Windows 11 — Puur Rust (Raw Win32 + Direct2D + DirectComposition + Liquid Glass + Spotlight + Updater)"
 
 [[bin]]
 name = "macdock"
@@ -104,6 +104,7 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -160,7 +161,7 @@ panic = "unwind"
       summary: 'Windows 11 PerMonitorV2 DPI-awareness manifest voor scherpe 100%-200% schaling',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.3.0.0" name="MacDock.Rust.Windows11"/>
+  <assemblyIdentity version="0.4.0.0" name="MacDock.Rust.Windows11"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -186,6 +187,7 @@ mod render;
 mod settings;
 #[cfg(windows)]
 mod state;
+mod updater;
 mod win32;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -208,8 +210,9 @@ impl Drop for SingleInstanceGuard {
 #[cfg(windows)]
 fn run_windows_app() -> windows::core::Result<()> {
     use crate::state::{
-        init_controller, rebuild_managed_windows, shutdown_controller,
+        init_controller, rebuild_managed_windows, shutdown_controller, take_pending_relaunch_exe,
     };
+    use crate::updater::cleanup_old_executable_safe;
     use crate::win32::appbar::unregister_all_appbars_safe;
     use crate::win32::system_services::sync_startup_registry;
     use crate::win32::taskbar::{install_panic_restore_hook, TaskbarFailsafeGuard};
@@ -222,20 +225,45 @@ fn run_windows_app() -> windows::core::Result<()> {
         HWND_BROADCAST, MSG,
     };
 
+    let after_update = std::env::args().any(|a| a.eq_ignore_ascii_case("--after-update"));
+    let max_attempts = if after_update { 28 } else { 1 };
+
     // Controleer single-instance mutex (gedeeld met de C#-versie) VOORDAT taakbalk of AppBar wordt aangeraakt!
-    let _instance_guard = unsafe {
-        let handle = CreateMutexW(None, true, w!("Local\\\\MacDock_SingleInstance_Mutex_v1"))?;
-        if windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS {
-            let activate_msg = RegisterWindowMessageW(w!("MacDock_ActivateExistingInstance_v1"));
-            if activate_msg != 0 {
-                let _ = PostMessageW(HWND_BROADCAST, activate_msg, WPARAM(0), LPARAM(0));
+    let instance_guard = {
+        let mut acquired: Option<SingleInstanceGuard> = None;
+        for attempt in 0..max_attempts {
+            let handle = unsafe {
+                CreateMutexW(None, true, w!("Local\\\\MacDock_SingleInstance_Mutex_v1"))?
+            };
+            let already =
+                unsafe { windows::Win32::Foundation::GetLastError() == ERROR_ALREADY_EXISTS };
+            if !already {
+                acquired = Some(SingleInstanceGuard(handle));
+                break;
             }
-            let _ = CloseHandle(handle);
-            return Ok(());
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            if attempt + 1 < max_attempts {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
         }
-        SingleInstanceGuard(handle)
+        match acquired {
+            Some(guard) => guard,
+            None => {
+                unsafe {
+                    let activate_msg =
+                        RegisterWindowMessageW(w!("MacDock_ActivateExistingInstance_v1"));
+                    if activate_msg != 0 {
+                        let _ = PostMessageW(HWND_BROADCAST, activate_msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+                return Ok(());
+            }
+        }
     };
 
+    cleanup_old_executable_safe();
     install_panic_restore_hook();
 
     unsafe {
@@ -247,7 +275,7 @@ fn run_windows_app() -> windows::core::Result<()> {
     let _ = sync_startup_registry(app_settings.start_with_windows);
 
     // RAII failsafe: herstelt de originele Windows-taakbalk gegarandeerd bij afsluiten of panic
-    let _taskbar_guard = TaskbarFailsafeGuard::new(app_settings.hide_windows_taskbar);
+    let taskbar_guard = TaskbarFailsafeGuard::new(app_settings.hide_windows_taskbar);
 
     init_controller(app_settings);
     rebuild_managed_windows()?;
@@ -258,9 +286,27 @@ fn run_windows_app() -> windows::core::Result<()> {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        shutdown_controller();
-        unregister_all_appbars_safe();
+    }
+
+    let pending_relaunch = take_pending_relaunch_exe();
+    shutdown_controller();
+    unregister_all_appbars_safe();
+    drop(taskbar_guard);
+    unsafe {
         CoUninitialize();
+    }
+    // Geef single-instance mutex vrij VOORDAT de bijgewerkte executable wordt gestart
+    drop(instance_guard);
+
+    if let Some(relaunch_exe) = pending_relaunch {
+        if relaunch_exe.exists() {
+            let mut cmd = std::process::Command::new(&relaunch_exe);
+            cmd.arg("--after-update");
+            if let Some(parent) = relaunch_exe.parent() {
+                cmd.current_dir(parent);
+            }
+            let _ = cmd.spawn();
+        }
     }
 
     Ok(())
@@ -420,6 +466,9 @@ pub struct DockSettings {
     pub use_mac_dock_start_menu: bool,
     pub duck_dock_for_windows_shell_overlays: bool,
     pub start_menu_favorite_keys: Vec<String>,
+    pub has_update_v6: bool,
+    pub check_for_updates_on_startup: bool,
+    pub dismissed_update_version: String,
 }
 
 impl Default for DockSettings {
@@ -463,6 +512,9 @@ impl Default for DockSettings {
             use_mac_dock_start_menu: true,
             duck_dock_for_windows_shell_overlays: true,
             start_menu_favorite_keys: Vec::new(),
+            has_update_v6: true,
+            check_for_updates_on_startup: true,
+            dismissed_update_version: String::new(),
         }
     }
 }
@@ -500,6 +552,11 @@ impl DockSettings {
         }
         if self.indicator_color.trim().is_empty() {
             self.indicator_color = "auto".to_string();
+        }
+        if !self.has_update_v6 {
+            self.has_update_v6 = true;
+            self.check_for_updates_on_startup = true;
+            self.dismissed_update_version.clear();
         }
         self
     }
@@ -1214,17 +1271,895 @@ pub fn evaluate_spotlight_expression(raw: &str) -> Option<String> {
 `,
     },
     {
+      path: 'src/updater.rs',
+      language: 'rust',
+      summary: 'Beveiligde in-app auto-updater met WinHTTP HTTPS-allowlist, pure-Rust FIPS 180-4 SHA-256 controle, SemVer/release-notes parser en atomische self-swap',
+      content: `use serde::Deserialize;
+use std::path::PathBuf;
+
+pub const GITHUB_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/MisterVerhoef/MacDock/releases/latest";
+pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/MisterVerhoef/MacDock/releases";
+pub const RUST_ASSET_FILE_NAME: &str = "MacDock-Rust.exe";
+pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+const ALLOWED_GITHUB_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+];
+
+#[cfg(windows)]
+const MIN_EXE_BYTES: usize = 50 * 1024;
+#[cfg(windows)]
+const MAX_EXE_BYTES: usize = 50 * 1024 * 1024;
+#[cfg(windows)]
+const MAX_META_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub tag_name: String,
+    pub release_title: String,
+    pub release_notes: String,
+    pub published_at: String,
+    pub html_url: String,
+    pub download_url: String,
+    pub checksums_url: String,
+    pub asset_size: u64,
+    pub is_newer: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub success: bool,
+    pub error_message: Option<String>,
+    pub info: Option<UpdateInfo>,
+}
+
+#[derive(Debug, Clone)]
+pub enum UpdateUiEvent {
+    CheckCompleted {
+        result: UpdateCheckResult,
+        show_window_if_current: bool,
+    },
+    InstallProgress {
+        percent: u8,
+        message: String,
+    },
+    InstallSucceeded(PathBuf),
+    InstallFailed(String),
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubAssetDto {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitHubReleaseDto {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    html_url: String,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    assets: Vec<GitHubAssetDto>,
+}
+
+pub fn cleanup_old_executable_safe() {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old_os = exe.into_os_string();
+        old_os.push(".old");
+        let old_path = PathBuf::from(old_os);
+        if old_path.exists() {
+            let _ = std::fs::remove_file(old_path);
+        }
+    }
+}
+
+/// Strikte HTTPS + GitHub host-allowlist zonder credentials of alternatieve poorten.
+pub fn is_allowed_github_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    let Some(rest) = trimmed.strip_prefix("https://") else {
+        return false;
+    };
+    let authority_end = rest.find(&['/', '?', '#'][..]).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') || authority.contains(':') {
+        return false;
+    }
+    ALLOWED_GITHUB_HOSTS
+        .iter()
+        .any(|allowed| authority.eq_ignore_ascii_case(allowed))
+}
+
+pub fn parse_semver(raw: &str) -> Option<(u32, u32, u32)> {
+    let mut clean = raw.trim();
+    if let Some(stripped) = clean.strip_prefix('v').or_else(|| clean.strip_prefix('V')) {
+        clean = stripped;
+    }
+    if let Some(idx) = clean.find('-') {
+        clean = &clean[..idx];
+    }
+    if let Some(idx) = clean.find('+') {
+        clean = &clean[..idx];
+    }
+    let parts: Vec<&str> = clean.split('.').collect();
+    if parts.len() < 2 || parts.len() > 4 {
+        return None;
+    }
+    let major: u32 = parts[0].parse().ok()?;
+    let minor: u32 = parts[1].parse().ok()?;
+    let patch: u32 = if parts.len() >= 3 {
+        parts[2].parse().ok()?
+    } else {
+        0
+    };
+    Some((major, minor, patch))
+}
+
+pub fn is_remote_newer(current_version: &str, remote_version: &str) -> bool {
+    let Some(cur) = parse_semver(current_version) else {
+        return false;
+    };
+    let Some(rem) = parse_semver(remote_version) else {
+        return false;
+    };
+    rem > cur
+}
+
+fn extract_semver_token_after(haystack: &str, prefix: &str) -> Option<String> {
+    let lower = haystack.to_ascii_lowercase();
+    let idx = lower.find(prefix)?;
+    let tail = haystack[idx + prefix.len()..].trim_start();
+    let token: String = tail
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == 'v' || *c == 'V')
+        .collect();
+    let (maj, min, pat) = parse_semver(&token)?;
+    Some(format!("{}.{}.{}", maj, min, pat))
+}
+
+fn extract_v_prefixed_semver(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len() {
+        if (bytes[i] == b'v' || bytes[i] == b'V')
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric())
+        {
+            let tail = &text[i + 1..];
+            let token: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if token.matches('.').count() >= 2 {
+                if let Some((maj, min, pat)) = parse_semver(&token) {
+                    return Some(format!("{}.{}.{}", maj, min, pat));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn format_release_notes(raw_body: &str) -> String {
+    if raw_body.trim().is_empty() {
+        return "Geen aanvullende release-informatie beschikbaar voor deze versie.".to_string();
+    }
+    let mut cleaned = String::with_capacity(raw_body.len());
+    let mut rest = raw_body;
+    while let Some(start) = rest.find("<!--") {
+        cleaned.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+
+    let mut out_lines: Vec<String> = Vec::new();
+    for raw_line in cleaned.replace("\\r\\n", "\\n").replace('\\r', "\\n").lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if !out_lines.is_empty() && !out_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+                out_lines.push(String::new());
+            }
+            continue;
+        }
+        let mut pretty = if let Some(s) = line.strip_prefix("### ") {
+            s.trim().to_string()
+        } else if let Some(s) = line.strip_prefix("## ") {
+            s.trim().to_string()
+        } else if let Some(s) = line.strip_prefix("# ") {
+            s.trim().to_string()
+        } else if let Some(s) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            format!("• {}", s.trim())
+        } else {
+            line.to_string()
+        };
+        pretty = pretty.replace("**", "").replace('\`', "");
+        out_lines.push(pretty);
+    }
+    let joined = out_lines.join("\\n").trim().to_string();
+    if joined.is_empty() {
+        "Geen aanvullende release-informatie beschikbaar voor deze versie.".to_string()
+    } else {
+        joined
+    }
+}
+
+pub fn format_published_date(iso: &str) -> String {
+    let trimmed = iso.trim();
+    if trimmed.len() >= 10 {
+        trimmed[..10].to_string()
+    } else {
+        String::new()
+    }
+}
+
+pub fn parse_sha256sums(sums_text: &str, target_filename: &str) -> Option<String> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.len() < 66 {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file_raw) = parts.next() else {
+            continue;
+        };
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let file_clean = file_raw.trim_start_matches('*');
+        let file_only = file_clean
+            .rsplit(&['/', '\\\\'][..])
+            .next()
+            .unwrap_or(file_clean);
+        if file_only.eq_ignore_ascii_case(target_filename) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn parse_github_release_json(
+    json_str: &str,
+    current_version: &str,
+    target_asset: &str,
+) -> Result<UpdateInfo, String> {
+    let dto: GitHubReleaseDto = serde_json::from_str(json_str)
+        .map_err(|e| format!("Release-informatie van GitHub kon niet worden gelezen: {e}"))?;
+
+    let version = if let Some((maj, min, pat)) = parse_semver(&dto.tag_name) {
+        format!("{}.{}.{}", maj, min, pat)
+    } else if let Some(v) = extract_semver_token_after(&dto.body, "macdock-version:") {
+        v
+    } else if let Some(v) = extract_v_prefixed_semver(&dto.name) {
+        v
+    } else if let Some(v) = extract_v_prefixed_semver(&dto.body) {
+        v
+    } else {
+        current_version.to_string()
+    };
+
+    let mut download_url = String::new();
+    let mut checksums_url = String::new();
+    let mut asset_size: u64 = 0;
+
+    for asset in &dto.assets {
+        if asset.name.eq_ignore_ascii_case(target_asset)
+            && is_allowed_github_url(&asset.browser_download_url)
+        {
+            download_url = asset.browser_download_url.clone();
+            asset_size = asset.size;
+        } else if asset.name.eq_ignore_ascii_case(CHECKSUMS_ASSET_NAME)
+            && is_allowed_github_url(&asset.browser_download_url)
+        {
+            checksums_url = asset.browser_download_url.clone();
+        }
+    }
+
+    let html_url = if is_allowed_github_url(&dto.html_url) {
+        dto.html_url
+    } else {
+        GITHUB_RELEASES_PAGE_URL.to_string()
+    };
+
+    let release_title = if dto.name.trim().is_empty() {
+        format!("MacDock v{}", version)
+    } else {
+        dto.name.trim().to_string()
+    };
+
+    Ok(UpdateInfo {
+        is_newer: is_remote_newer(current_version, &version),
+        version,
+        tag_name: if dto.tag_name.is_empty() {
+            "latest".to_string()
+        } else {
+            dto.tag_name
+        },
+        release_title,
+        release_notes: format_release_notes(&dto.body),
+        published_at: format_published_date(&dto.published_at),
+        html_url,
+        download_url,
+        checksums_url,
+        asset_size,
+    })
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 (nul externe crates, 100% testbaar op Linux en Windows).
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut hex = String::with_capacity(64);
+    for word in &h {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:08x}", word);
+    }
+    hex
+}
+
+#[cfg(windows)]
+struct WinHttpGuard(*mut core::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for WinHttpGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Networking::WinHttp::WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn to_wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn split_https_host_and_path(url: &str) -> Result<(String, String), String> {
+    if !is_allowed_github_url(url) {
+        return Err("Onveilige of niet-toegestane download-URL geblokkeerd.".to_string());
+    }
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .ok_or_else(|| "Alleen HTTPS-verbindingen zijn toegestaan.".to_string())?;
+    let slash = rest.find('/').unwrap_or(rest.len());
+    let host = rest[..slash].to_string();
+    let path = if slash < rest.len() {
+        rest[slash..].to_string()
+    } else {
+        "/".to_string()
+    };
+    Ok((host, path))
+}
+
+#[cfg(windows)]
+fn winhttp_get_bytes<F>(
+    initial_url: &str,
+    max_bytes: usize,
+    timeout_ms: i32,
+    mut on_percent: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(u8),
+{
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::Networking::WinHttp::{
+        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
+        WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WinHttpSetOption, WinHttpSetTimeouts, INTERNET_DEFAULT_HTTPS_PORT,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE,
+        WINHTTP_OPTION_DISABLE_FEATURE, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    let ua = to_wide_z(&format!("MacDock-Rust/{} (Windows 11)", crate::APP_VERSION));
+    let session = unsafe {
+        WinHttpOpen(
+            PCWSTR(ua.as_ptr()),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        )
+    };
+    if session.is_null() {
+        return Err("WinHTTP-sessie kon niet worden gestart.".to_string());
+    }
+    let _session_guard = WinHttpGuard(session);
+
+    let mut current_url = initial_url.to_string();
+    for _hop in 0..6 {
+        let (host, path) = split_https_host_and_path(&current_url)?;
+        let host_w = to_wide_z(&host);
+        let path_w = to_wide_z(&path);
+
+        let connect = unsafe {
+            WinHttpConnect(session, PCWSTR(host_w.as_ptr()), INTERNET_DEFAULT_HTTPS_PORT, 0)
+        };
+        if connect.is_null() {
+            return Err(format!("Kan geen HTTPS-verbinding maken met {}.", host));
+        }
+        let _conn_guard = WinHttpGuard(connect);
+
+        let request = unsafe {
+            WinHttpOpenRequest(
+                connect,
+                w!("GET"),
+                PCWSTR(path_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        };
+        if request.is_null() {
+            return Err("HTTPS-verzoek kon niet worden aangemaakt.".to_string());
+        }
+        let _req_guard = WinHttpGuard(request);
+
+        unsafe {
+            let _ = WinHttpSetTimeouts(request, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
+            let disable_redirects = WINHTTP_DISABLE_REDIRECTS;
+            let _ = WinHttpSetOption(
+                Some(request),
+                WINHTTP_OPTION_DISABLE_FEATURE,
+                Some(&disable_redirects.to_ne_bytes()),
+            );
+
+            let extra_headers = to_wide_z("Accept: application/vnd.github+json\\r\\n");
+            WinHttpSendRequest(
+                request,
+                Some(&extra_headers[..extra_headers.len() - 1]),
+                None,
+                0,
+                0,
+                0,
+            )
+            .map_err(|e| format!("Netwerkfout tijdens ophalen van update: {e}"))?;
+
+            WinHttpReceiveResponse(request, std::ptr::null_mut())
+                .map_err(|e| format!("Geen antwoord ontvangen van GitHub: {e}"))?;
+
+            let mut status_code: u32 = 0;
+            let mut status_size = std::mem::size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut status_code as *mut u32 as *mut core::ffi::c_void),
+                &mut status_size,
+                std::ptr::null_mut(),
+            )
+            .map_err(|e| format!("HTTP-status kon niet worden gelezen: {e}"))?;
+
+            if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+                let mut loc_buf = vec![0u16; 2048];
+                let mut loc_bytes = (loc_buf.len() * 2) as u32;
+                WinHttpQueryHeaders(
+                    request,
+                    WINHTTP_QUERY_LOCATION,
+                    PCWSTR::null(),
+                    Some(loc_buf.as_mut_ptr() as *mut core::ffi::c_void),
+                    &mut loc_bytes,
+                    std::ptr::null_mut(),
+                )
+                .map_err(|_| "Redirect zonder geldige doellocatie ontvangen.".to_string())?;
+                let char_len = (loc_bytes as usize / 2).min(loc_buf.len());
+                let loc = String::from_utf16_lossy(&loc_buf[..char_len])
+                    .trim_matches('\\0')
+                    .trim()
+                    .to_string();
+                if loc.starts_with('/') {
+                    current_url = format!("https://{}{}", host, loc);
+                } else {
+                    current_url = loc;
+                }
+                continue;
+            }
+
+            if !(200..300).contains(&status_code) {
+                return Err(format!("GitHub gaf HTTP-status {} terug.", status_code));
+            }
+
+            let mut content_len: u32 = 0;
+            let mut cl_size = std::mem::size_of::<u32>() as u32;
+            let expected_len: usize = if WinHttpQueryHeaders(
+                request,
+                WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some(&mut content_len as *mut u32 as *mut core::ffi::c_void),
+                &mut cl_size,
+                std::ptr::null_mut(),
+            )
+            .is_ok()
+            {
+                content_len as usize
+            } else {
+                0
+            };
+
+            if expected_len > max_bytes {
+                return Err("Download overschrijdt de maximaal toegestane grootte.".to_string());
+            }
+
+            let mut body: Vec<u8> = Vec::with_capacity(expected_len.min(max_bytes));
+            let mut last_pct: u8 = 255;
+            loop {
+                let mut avail: u32 = 0;
+                WinHttpQueryDataAvailable(request, &mut avail)
+                    .map_err(|e| format!("Fout bij lezen van downloadstroom: {e}"))?;
+                if avail == 0 {
+                    break;
+                }
+                let to_read = (avail as usize).min(32768);
+                if body.len().saturating_add(to_read) > max_bytes {
+                    return Err(
+                        "Download overschrijdt de maximaal toegestane grootte.".to_string()
+                    );
+                }
+                let mut chunk = vec![0u8; to_read];
+                let mut actually_read: u32 = 0;
+                WinHttpReadData(
+                    request,
+                    chunk.as_mut_ptr() as *mut core::ffi::c_void,
+                    to_read as u32,
+                    &mut actually_read,
+                )
+                .map_err(|e| format!("Download onderbroken: {e}"))?;
+                if actually_read == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..actually_read as usize]);
+                if expected_len > 0 {
+                    let pct = ((body.len() as u64 * 100) / expected_len as u64).min(100) as u8;
+                    if pct != last_pct {
+                        last_pct = pct;
+                        on_percent(pct);
+                    }
+                }
+            }
+            on_percent(100);
+            return Ok(body);
+        }
+    }
+
+    Err("Te veel redirects tijdens het downloaden van de update.".to_string())
+}
+
+#[cfg(windows)]
+pub fn check_for_updates(current_version: &str) -> UpdateCheckResult {
+    match winhttp_get_bytes(GITHUB_RELEASES_API_URL, MAX_META_BYTES, 12_000, |_| {}) {
+        Ok(bytes) => match String::from_utf8(bytes) {
+            Ok(text) => match parse_github_release_json(&text, current_version, RUST_ASSET_FILE_NAME)
+            {
+                Ok(info) => UpdateCheckResult {
+                    success: true,
+                    error_message: None,
+                    info: Some(info),
+                },
+                Err(err) => UpdateCheckResult {
+                    success: false,
+                    error_message: Some(err),
+                    info: None,
+                },
+            },
+            Err(_) => UpdateCheckResult {
+                success: false,
+                error_message: Some("Ongeldige UTF-8 reactie ontvangen van GitHub.".to_string()),
+                info: None,
+            },
+        },
+        Err(err) => UpdateCheckResult {
+            success: false,
+            error_message: Some(format!("Kan nu niet controleren op updates: {}", err)),
+            info: None,
+        },
+    }
+}
+
+#[cfg(windows)]
+pub fn download_verify_and_stage_update<F>(
+    info: &UpdateInfo,
+    mut on_progress: F,
+) -> Result<PathBuf, String>
+where
+    F: FnMut(u8, &str),
+{
+    if !is_allowed_github_url(&info.download_url) {
+        return Err(
+            "Geen geldige downloadlink voor MacDock-Rust.exe gevonden in deze release.".to_string(),
+        );
+    }
+    if !is_allowed_github_url(&info.checksums_url) {
+        return Err(
+            "SHA256SUMS.txt ontbreekt in deze release; update wordt uit veiligheidsoverwegingen niet automatisch geïnstalleerd."
+                .to_string(),
+        );
+    }
+
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Huidige uitvoerbare locatie onbekend: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Doelmap van MacDock-Rust.exe is ongeldig.".to_string())?;
+
+    on_progress(5, "Beveiligingscheck (SHA256SUMS.txt) ophalen...");
+    let sums_bytes = winhttp_get_bytes(&info.checksums_url, MAX_META_BYTES, 15_000, |_| {})?;
+    let sums_text = String::from_utf8(sums_bytes)
+        .map_err(|_| "SHA256SUMS.txt kon niet worden gelezen.".to_string())?;
+    let expected_hash = parse_sha256sums(&sums_text, RUST_ASSET_FILE_NAME).ok_or_else(|| {
+        "Geen geldige SHA-256 controlewaarde voor MacDock-Rust.exe gevonden in SHA256SUMS.txt."
+            .to_string()
+    })?;
+
+    let ver_label = info.version.clone();
+    on_progress(12, &format!("MacDock v{} downloaden...", ver_label));
+    let exe_bytes = winhttp_get_bytes(&info.download_url, MAX_EXE_BYTES, 60_000, |dl_pct| {
+        let mapped = 12u8.saturating_add(((dl_pct as u16 * 72) / 100) as u8);
+        on_progress(
+            mapped,
+            &format!("MacDock v{} downloaden ({}%)...", ver_label, dl_pct),
+        );
+    })?;
+
+    if exe_bytes.len() < MIN_EXE_BYTES
+        || exe_bytes.len() > MAX_EXE_BYTES
+        || exe_bytes.get(0) != Some(&0x4D)
+        || exe_bytes.get(1) != Some(&0x5A)
+    {
+        return Err("Gedownload bestand is geen geldige Windows-executable.".to_string());
+    }
+
+    on_progress(88, "SHA-256 integriteit controleren...");
+    let actual_hash = sha256_hex(&exe_bytes);
+    if !actual_hash.eq_ignore_ascii_case(&expected_hash) {
+        return Err("SHA-256 controle mislukt. Download wordt niet geïnstalleerd.".to_string());
+    }
+
+    on_progress(94, "Nieuwe versie klaarmaken...");
+    let staged_path = exe_dir.join(format!("MacDock-Rust.update.{}.tmp", std::process::id()));
+    let mut old_os = current_exe.clone().into_os_string();
+    old_os.push(".old");
+    let backup_path = PathBuf::from(old_os);
+
+    std::fs::write(&staged_path, &exe_bytes)
+        .map_err(|e| format!("Tijdelijk updatebestand kon niet worden geschreven: {e}"))?;
+
+    if backup_path.exists() {
+        let _ = std::fs::remove_file(&backup_path);
+    }
+
+    if let Err(e) = std::fs::rename(&current_exe, &backup_path) {
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(format!("Huidige executable kon niet worden vervangen: {e}"));
+    }
+
+    if let Err(e) = std::fs::rename(&staged_path, &current_exe) {
+        let _ = std::fs::rename(&backup_path, &current_exe);
+        let _ = std::fs::remove_file(&staged_path);
+        return Err(format!("Nieuwe versie kon niet worden geplaatst: {e}"));
+    }
+
+    on_progress(100, "Update geverifieerd! MacDock wordt opnieuw gestart...");
+    Ok(current_exe)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn semver_parsing_and_comparison_work() {
+        assert_eq!(parse_semver("0.4.0"), Some((0, 4, 0)));
+        assert_eq!(parse_semver("v1.2.3-beta.1"), Some((1, 2, 3)));
+        assert!(is_remote_newer("0.3.0", "0.4.0"));
+        assert!(is_remote_newer("0.4.0", "0.4.1"));
+        assert!(is_remote_newer("0.4.0", "1.0.0"));
+        assert!(!is_remote_newer("0.4.0", "0.4.0"));
+        assert!(!is_remote_newer("0.4.0", "0.3.9"));
+        assert!(!is_remote_newer("0.4.0", "latest"));
+    }
+
+    #[test]
+    fn github_url_allowlist_blocks_untrusted_hosts_and_http() {
+        assert!(is_allowed_github_url(
+            "https://api.github.com/repos/MisterVerhoef/MacDock/releases/latest"
+        ));
+        assert!(is_allowed_github_url(
+            "https://objects.githubusercontent.com/github-production-release-asset/foo"
+        ));
+        assert!(is_allowed_github_url(
+            "https://github.com/MisterVerhoef/MacDock/releases/download/latest/MacDock-Rust.exe"
+        ));
+        assert!(!is_allowed_github_url(
+            "http://github.com/MisterVerhoef/MacDock/releases/latest"
+        ));
+        assert!(!is_allowed_github_url(
+            "https://evil-github.com/MisterVerhoef/MacDock.exe"
+        ));
+        assert!(!is_allowed_github_url(
+            "https://github.com@evil.example/MacDock.exe"
+        ));
+        assert!(!is_allowed_github_url(
+            "https://github.com:8443/MisterVerhoef/MacDock.exe"
+        ));
+    }
+
+    #[test]
+    fn parses_sha256sums_correctly() {
+        let sums = concat!(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  MacDock.exe\\n",
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *dist/MacDock-Rust.exe\\n"
+        );
+        assert_eq!(
+            parse_sha256sums(sums, "MacDock-Rust.exe").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(parse_sha256sums(sums, "Missing.exe"), None);
+    }
+
+    #[test]
+    fn parses_rolling_latest_release_with_version_marker_and_notes() {
+        let json = r#"{
+            "tag_name": "latest",
+            "name": "MacDock v0.5.0 voor Windows 11 — Nieuwste build",
+            "published_at": "2026-12-26T10:00:00Z",
+            "html_url": "https://github.com/MisterVerhoef/MacDock/releases/tag/latest",
+            "body": "<!-- macdock-version: 0.5.0 -->\\n### Wat is nieuw in v0.5.0\\n- **Auto-updater** met release info\\n- Snellere blur",
+            "assets": [
+                {
+                    "name": "MacDock-Rust.exe",
+                    "browser_download_url": "https://github.com/MisterVerhoef/MacDock/releases/download/latest/MacDock-Rust.exe",
+                    "size": 1234567
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/MisterVerhoef/MacDock/releases/download/latest/SHA256SUMS.txt",
+                    "size": 512
+                }
+            ]
+        }"#;
+        let info = parse_github_release_json(json, "0.4.0", RUST_ASSET_FILE_NAME).unwrap();
+        assert_eq!(info.version, "0.5.0");
+        assert!(info.is_newer);
+        assert_eq!(info.published_at, "2026-12-26");
+        assert!(info.release_notes.contains("• Auto-updater met release info"));
+        assert!(!info.release_notes.contains("macdock-version"));
+        assert!(info.download_url.ends_with("MacDock-Rust.exe"));
+        assert!(info.checksums_url.ends_with("SHA256SUMS.txt"));
+    }
+}
+`,
+    },
+    {
       path: 'src/state.rs',
       language: 'rust',
-      summary: 'Centrale UI-thread AppController voor live synchronisatie tussen Dock, Bovenbalk, Tahoe Instellingen, Startmenu en App-kiezer',
+      summary: 'Centrale UI-thread AppController voor live synchronisatie tussen Dock, Bovenbalk, Tahoe Instellingen, Startmenu, App-kiezer en Auto-Updater',
       content: `use crate::render::d2d_context_menu::{ContextMenuEntry, TahoeContextMenuWindow};
 use crate::render::d2d_dock::D2dDockWindow;
 use crate::render::d2d_popovers::{
     AppPickerWindow, DockTooltipWindow, MacDockSpotlightWindow, MacDockStartMenuWindow,
+    TahoeUpdateWindow,
 };
 use crate::render::d2d_settings::TahoeSettingsWindow;
 use crate::render::d2d_topbar::D2dTopBarWindow;
 use crate::settings::{DockItem, DockSettings, DockSettingsStore};
+use crate::updater::{
+    check_for_updates, download_verify_and_stage_update, UpdateCheckResult, UpdateInfo,
+    UpdateUiEvent,
+};
 use crate::win32::appbar::unregister_all_appbars_safe;
 use crate::win32::monitors::{enumerate_monitors, resolve_monitor_at_cursor, MonitorDescriptor};
 use crate::win32::system_services::{
@@ -1232,12 +2167,16 @@ use crate::win32::system_services::{
 };
 use crate::win32::taskbar::{restore_all_taskbars_safe, set_taskbars_hidden};
 use std::cell::RefCell;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage, WM_APP};
 
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 10;
+pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 11;
+
+static UPDATE_EVENT_QUEUE: Mutex<Vec<UpdateUiEvent>> = Mutex::new(Vec::new());
 
 pub struct AppController {
     pub settings: DockSettings,
@@ -1247,10 +2186,17 @@ pub struct AppController {
     pub settings_window: Option<TahoeSettingsWindow>,
     pub start_menu_window: Option<MacDockStartMenuWindow>,
     pub spotlight_window: Option<MacDockSpotlightWindow>,
+    pub update_window: Option<TahoeUpdateWindow>,
     pub app_picker_window: Option<AppPickerWindow>,
     pub context_menu_window: Option<TahoeContextMenuWindow>,
     pub tooltip_window: Option<DockTooltipWindow>,
     pub cached_candidates: Vec<AppCandidate>,
+    pub latest_update_check: Option<UpdateCheckResult>,
+    pub update_check_in_progress: bool,
+    pub update_install_in_progress: bool,
+    pub update_progress_pct: u8,
+    pub update_status_message: String,
+    pub pending_relaunch_exe: Option<PathBuf>,
     pub last_monitor_key: String,
     pub last_all_monitors: bool,
     pub last_show_topbar: bool,
@@ -1275,10 +2221,17 @@ pub fn init_controller(settings: DockSettings) {
             settings_window: None,
             start_menu_window: None,
             spotlight_window: None,
+            update_window: None,
             app_picker_window: None,
             context_menu_window: None,
             tooltip_window: None,
             cached_candidates: candidates,
+            latest_update_check: None,
+            update_check_in_progress: false,
+            update_install_in_progress: false,
+            update_progress_pct: 0,
+            update_status_message: String::new(),
+            pending_relaunch_exe: None,
             last_monitor_key: monitor_key,
             last_all_monitors: all_monitors,
             last_show_topbar: show_topbar,
@@ -1293,11 +2246,20 @@ pub fn shutdown_controller() {
         ctrl.context_menu_window = None;
         ctrl.start_menu_window = None;
         ctrl.spotlight_window = None;
+        ctrl.update_window = None;
         ctrl.app_picker_window = None;
         ctrl.settings_window = None;
         ctrl.docks.clear();
         ctrl.topbars.clear();
     }
+}
+
+pub fn take_pending_relaunch_exe() -> Option<PathBuf> {
+    CONTROLLER.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .and_then(|c| c.pending_relaunch_exe.take())
+    })
 }
 
 pub fn current_settings() -> DockSettings {
@@ -1743,6 +2705,309 @@ pub fn exit_macdock_cleanly() {
     restore_all_taskbars_safe();
     unsafe {
         PostQuitMessage(0);
+    }
+}
+
+pub fn available_update_info() -> Option<UpdateInfo> {
+    CONTROLLER.with(|slot| {
+        slot.borrow().as_ref().and_then(|c| {
+            c.latest_update_check
+                .as_ref()
+                .filter(|r| r.success)
+                .and_then(|r| r.info.as_ref())
+                .filter(|info| info.is_newer)
+                .cloned()
+        })
+    })
+}
+
+pub fn update_status_snapshot() -> (Option<UpdateCheckResult>, bool, bool, u8, String) {
+    CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|c| {
+                (
+                    c.latest_update_check.clone(),
+                    c.update_check_in_progress,
+                    c.update_install_in_progress,
+                    c.update_progress_pct,
+                    c.update_status_message.clone(),
+                )
+            })
+            .unwrap_or((None, false, false, 0, String::new()))
+    })
+}
+
+fn primary_dock_hwnd_raw() -> isize {
+    CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|c| c.docks.first().map(|d| d.hwnd().0 as isize))
+            .unwrap_or(0)
+    })
+}
+
+fn push_update_event_and_notify(target_hwnd_raw: isize, ev: UpdateUiEvent) {
+    if let Ok(mut queue) = UPDATE_EVENT_QUEUE.lock() {
+        queue.push(ev);
+    }
+    if target_hwnd_raw != 0 {
+        unsafe {
+            let hwnd = HWND(target_hwnd_raw as *mut core::ffi::c_void);
+            let _ = PostMessageW(hwnd, WM_APP_UPDATE_EVENT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn broadcast_update_ui_refresh() {
+    let hwnds: Vec<HWND> = CONTROLLER.with(|slot| {
+        let guard = slot.borrow();
+        let Some(ctrl) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut list = Vec::new();
+        for tb in &ctrl.topbars {
+            list.push(tb.hwnd());
+        }
+        if let Some(ref sw) = ctrl.settings_window {
+            list.push(sw.hwnd());
+        }
+        if let Some(ref uw) = ctrl.update_window {
+            list.push(uw.hwnd());
+        }
+        list
+    });
+    unsafe {
+        for h in hwnds {
+            if !h.0.is_null() {
+                let _ = PostMessageW(h, WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+pub fn open_update_window() {
+    let existing = CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|c| c.update_window.as_ref().map(|w| w.hwnd()))
+    });
+    if let Some(hwnd) = existing {
+        TahoeUpdateWindow::focus(hwnd);
+        broadcast_update_ui_refresh();
+        return;
+    }
+
+    let settings = current_settings();
+    if let Ok(win) = TahoeUpdateWindow::create(settings) {
+        CONTROLLER.with(|slot| {
+            if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                ctrl.update_window = Some(win);
+            }
+        });
+    }
+
+    let should_kick_check = CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|c| c.latest_update_check.is_none() && !c.update_check_in_progress)
+            .unwrap_or(false)
+    });
+    if should_kick_check {
+        check_for_updates_async(true);
+    }
+}
+
+pub fn on_update_window_closed() {
+    CONTROLLER.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(ctrl) = guard.as_mut() {
+                ctrl.update_window = None;
+            }
+        }
+    });
+}
+
+pub fn dismiss_update_version(version: &str) {
+    let clean = version.trim().to_string();
+    if clean.is_empty() {
+        return;
+    }
+    update_settings(|s| {
+        s.dismissed_update_version = clean;
+    });
+}
+
+pub fn check_for_updates_async(show_window_if_current: bool) {
+    if show_window_if_current {
+        open_update_window();
+    }
+
+    let already_running = CONTROLLER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(ctrl) = guard.as_mut() else {
+            return true;
+        };
+        if ctrl.update_check_in_progress {
+            return true;
+        }
+        ctrl.update_check_in_progress = true;
+        ctrl.update_status_message =
+            "Controleren op nieuwe MacDock-versies via GitHub...".to_string();
+        false
+    });
+    if already_running {
+        return;
+    }
+
+    broadcast_update_ui_refresh();
+    let dock_hwnd_raw = primary_dock_hwnd_raw();
+    std::thread::spawn(move || {
+        let result = check_for_updates(crate::APP_VERSION);
+        push_update_event_and_notify(
+            dock_hwnd_raw,
+            UpdateUiEvent::CheckCompleted {
+                result,
+                show_window_if_current,
+            },
+        );
+    });
+}
+
+pub fn start_in_app_update() {
+    let Some(info) = available_update_info() else {
+        return;
+    };
+    let started = CONTROLLER.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let Some(ctrl) = guard.as_mut() else {
+            return false;
+        };
+        if ctrl.update_install_in_progress {
+            return false;
+        }
+        ctrl.update_install_in_progress = true;
+        ctrl.update_progress_pct = 4;
+        ctrl.update_status_message = "Update voorbereiden...".to_string();
+        true
+    });
+    if !started {
+        return;
+    }
+
+    broadcast_update_ui_refresh();
+    let dock_hwnd_raw = primary_dock_hwnd_raw();
+    std::thread::spawn(move || {
+        let outcome = download_verify_and_stage_update(&info, |pct, msg| {
+            push_update_event_and_notify(
+                dock_hwnd_raw,
+                UpdateUiEvent::InstallProgress {
+                    percent: pct,
+                    message: msg.to_string(),
+                },
+            );
+        });
+        match outcome {
+            Ok(path) => {
+                push_update_event_and_notify(dock_hwnd_raw, UpdateUiEvent::InstallSucceeded(path));
+            }
+            Err(err) => {
+                push_update_event_and_notify(dock_hwnd_raw, UpdateUiEvent::InstallFailed(err));
+            }
+        }
+    });
+}
+
+pub fn drain_update_events() {
+    let events: Vec<UpdateUiEvent> = match UPDATE_EVENT_QUEUE.lock() {
+        Ok(mut queue) => std::mem::take(&mut *queue),
+        Err(_) => return,
+    };
+    if events.is_empty() {
+        return;
+    }
+
+    let mut should_open_dialog = false;
+    let mut should_exit_and_relaunch = false;
+
+    for ev in events {
+        match ev {
+            UpdateUiEvent::CheckCompleted {
+                result,
+                show_window_if_current,
+            } => {
+                CONTROLLER.with(|slot| {
+                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                        ctrl.update_check_in_progress = false;
+                        if !result.success {
+                            ctrl.update_status_message = result
+                                .error_message
+                                .clone()
+                                .unwrap_or_else(|| "Controleren op updates mislukt.".to_string());
+                        } else if let Some(ref info) = result.info {
+                            if info.is_newer {
+                                ctrl.update_status_message = format!(
+                                    "Klaar om MacDock v{} veilig te installeren (met SHA-256 controle).",
+                                    info.version
+                                );
+                                let dismissed = ctrl
+                                    .settings
+                                    .dismissed_update_version
+                                    .eq_ignore_ascii_case(&info.version);
+                                if ctrl.update_window.is_none()
+                                    && (show_window_if_current || !dismissed)
+                                {
+                                    should_open_dialog = true;
+                                }
+                            } else {
+                                ctrl.update_status_message = format!(
+                                    "Je gebruikt de nieuwste versie van MacDock (v{}).",
+                                    crate::APP_VERSION
+                                );
+                            }
+                        }
+                        ctrl.latest_update_check = Some(result);
+                    }
+                });
+            }
+            UpdateUiEvent::InstallProgress { percent, message } => {
+                CONTROLLER.with(|slot| {
+                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                        ctrl.update_progress_pct = percent;
+                        ctrl.update_status_message = message;
+                    }
+                });
+            }
+            UpdateUiEvent::InstallSucceeded(exe_path) => {
+                CONTROLLER.with(|slot| {
+                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                        ctrl.update_install_in_progress = false;
+                        ctrl.update_progress_pct = 100;
+                        ctrl.update_status_message =
+                            "Update voltooid! MacDock start opnieuw op...".to_string();
+                        ctrl.pending_relaunch_exe = Some(exe_path);
+                    }
+                });
+                should_exit_and_relaunch = true;
+            }
+            UpdateUiEvent::InstallFailed(err) => {
+                CONTROLLER.with(|slot| {
+                    if let Some(ctrl) = slot.borrow_mut().as_mut() {
+                        ctrl.update_install_in_progress = false;
+                        ctrl.update_progress_pct = 0;
+                        ctrl.update_status_message = err;
+                    }
+                });
+            }
+        }
+    }
+
+    broadcast_update_ui_refresh();
+    if should_open_dialog {
+        open_update_window();
+    }
+    if should_exit_and_relaunch {
+        exit_macdock_cleanly();
     }
 }
 `,

@@ -5,7 +5,7 @@ export function buildRustRenderWindowsFiles(): RustProjectFile[] {
     {
       path: 'src/render/d2d_settings.rs',
       language: 'rust',
-      summary: 'macOS Tahoe Liquid Glass Instellingen-venster (Direct2D + Windows 11 Acrylic) met 4 tabs, 6 presets, sliders, toggles, tint-swatches en live mini-Dock preview',
+      summary: 'macOS Tahoe Liquid Glass Instellingen-venster (Direct2D + Windows 11 Acrylic) met 5 tabs (incl. Updates), 6 presets, sliders, toggles, tint-swatches en live mini-Dock preview',
       content: `use crate::render::glass::{
     draw_gradient_tile, draw_mini_dock_preview, draw_slider_bar, draw_tahoe_window_surface,
     draw_text_line, draw_toggle_switch, make_text_format, pt, rect_contains, rect_f, rgba,
@@ -13,7 +13,8 @@ export function buildRustRenderWindowsFiles(): RustProjectFile[] {
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    current_settings, on_settings_window_closed, open_app_picker_window, update_settings,
+    available_update_info, check_for_updates_async, current_settings, on_settings_window_closed,
+    open_app_picker_window, open_update_window, update_settings, update_status_snapshot,
     WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
@@ -86,6 +87,9 @@ enum HitAction {
     ToggleRunningSection,
     ToggleRecycleBin,
     ToggleStartWithWindows,
+    ToggleCheckUpdates,
+    CheckForUpdates,
+    OpenUpdateWindow,
     ResetDefaults,
     Slider(SliderKind),
 }
@@ -362,12 +366,14 @@ impl SettingsState {
             muted,
         );
 
-        // 4 Zijbalk-tabs
-        let tabs: [(&str, (f32, f32, f32)); 4] = [
+        // 5 Zijbalk-tabs (incl. Updates)
+        let has_avail_update = available_update_info().is_some();
+        let tabs: [(&str, (f32, f32, f32)); 5] = [
             ("Stijl & Glas", (0.22, 0.72, 0.98)),
             ("Vorm & Iconen", (0.60, 0.42, 0.98)),
             ("Beeldschermen", (0.18, 0.78, 0.58)),
             ("Taakbalk & Apps", (0.96, 0.58, 0.20)),
+            ("Updates", (0.06, 0.65, 0.91)),
         ];
         for (idx, (label, col)) in tabs.iter().enumerate() {
             let ty = 104.0 + idx as f32 * 44.0;
@@ -416,9 +422,21 @@ impl SettingsState {
                 ctx,
                 &self.body_fmt,
                 label,
-                rect_f(tr.left + 36.0, ty, tr.right - 8.0, ty + 36.0),
+                rect_f(tr.left + 36.0, ty, tr.right - 22.0, ty + 36.0),
                 if active { fg } else { muted },
             );
+            if idx == 4 && has_avail_update {
+                if let Ok(dot) = ctx.CreateSolidColorBrush(&rgba(0.22, 0.78, 1.0, 0.98), None) {
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: pt(tr.right - 14.0, ty + 18.0),
+                            radiusX: 4.5,
+                            radiusY: 4.5,
+                        },
+                        &dot,
+                    );
+                }
+            }
             self.hits.push(HitItem {
                 rect: tr,
                 action: HitAction::SelectTab(idx),
@@ -481,7 +499,7 @@ impl SettingsState {
         });
 
         // Bovenbalk rechts: tabtitel + sluitknop (×)
-        let active_title = tabs[self.active_tab.min(3)].0;
+        let active_title = tabs[self.active_tab.min(4)].0;
         draw_text_line(
             ctx,
             &self.title_fmt,
@@ -793,7 +811,7 @@ impl SettingsState {
                 let ah_lbl = format!("{} ms", self.settings.auto_hide_duration_ms);
                 y = self.draw_slider_row(ctx, content_left, y, w, "Auto-Hide animatieduur", &ah_lbl, SliderKind::AutoHideMs, dark, fg, muted, card_bg, card_rim);
             }
-            _ => {
+            3 => {
                 // TAB 3: TAAKBALK & APPS
                 y = self.draw_toggle_row(ctx, content_left, y, w, "Windows 11-taakbalk verbergen", self.settings.hide_windows_taskbar, HitAction::ToggleHideTaskbar, dark, fg, card_bg, card_rim);
                 y = self.draw_toggle_row(ctx, content_left, y, w, "macOS-bovenbalk tonen (met AppBar)", self.settings.show_top_menu_bar, HitAction::ToggleTopBar, dark, fg, card_bg, card_rim);
@@ -813,6 +831,150 @@ impl SettingsState {
                     scrollable: true,
                 });
                 y += 46.0;
+            }
+            _ => {
+                // TAB 4: UPDATES & RELEASE-INFORMATIE
+                let (last_check, checking, installing, pct, status_msg) = update_status_snapshot();
+                let avail = available_update_info();
+
+                let status_card = rect_f(content_left, y, content_right, y + 126.0);
+                let accent_bg = if avail.is_some() {
+                    rgba(0.06, 0.65, 0.91, if dark { 0.18 } else { 0.14 })
+                } else {
+                    card_bg
+                };
+                let accent_rim = if avail.is_some() {
+                    rgba(0.32, 0.78, 1.0, 0.58)
+                } else {
+                    card_rim
+                };
+                self.draw_card(ctx, status_card, accent_bg, accent_rim);
+
+                let headline = if let Some(ref info) = avail {
+                    format!("Nieuwe versie beschikbaar: v{} (huidig: v{})", info.version, crate::APP_VERSION)
+                } else {
+                    format!("MacDock Rust v{}", crate::APP_VERSION)
+                };
+                draw_text_line(
+                    ctx,
+                    &self.section_fmt,
+                    &headline,
+                    rect_f(content_left + 16.0, y + 12.0, content_right - 16.0, y + 34.0),
+                    fg,
+                );
+
+                let sub_status = if !status_msg.is_empty() {
+                    status_msg.clone()
+                } else if checking {
+                    "Controleren op nieuwe MacDock-versies via GitHub...".to_string()
+                } else if installing {
+                    format!("Update installeren ({}%)...", pct)
+                } else {
+                    "Controleer op nieuwe MacDock-releases met automatische SHA-256 controle.".to_string()
+                };
+                draw_text_line(
+                    ctx,
+                    &self.small_fmt,
+                    &sub_status,
+                    rect_f(content_left + 16.0, y + 38.0, content_right - 16.0, y + 60.0),
+                    muted,
+                );
+
+                let check_btn = rect_f(content_left + 16.0, y + 74.0, content_left + 220.0, y + 110.0);
+                let check_lbl = if checking {
+                    "Bezig met controleren..."
+                } else {
+                    "Controleren op updates"
+                };
+                self.draw_action_btn(
+                    ctx,
+                    check_btn,
+                    check_lbl,
+                    if checking {
+                        rgba(0.40, 0.48, 0.58, 0.70)
+                    } else {
+                        rgba(0.14, 0.60, 0.94, 0.90)
+                    },
+                );
+                if !checking && !installing {
+                    self.hits.push(HitItem {
+                        rect: check_btn,
+                        action: HitAction::CheckForUpdates,
+                        scrollable: true,
+                    });
+                }
+
+                let open_btn = rect_f(content_left + 232.0, y + 74.0, content_left + 448.0, y + 110.0);
+                let open_lbl = if let Some(ref info) = avail {
+                    format!("Update naar v{} & release info", info.version)
+                } else {
+                    "Release-informatie openen".to_string()
+                };
+                self.draw_action_btn(
+                    ctx,
+                    open_btn,
+                    &open_lbl,
+                    if avail.is_some() {
+                        rgba(0.08, 0.70, 0.56, 0.92)
+                    } else if dark {
+                        rgba(1.0, 1.0, 1.0, 0.14)
+                    } else {
+                        rgba(0.12, 0.18, 0.28, 0.18)
+                    },
+                );
+                self.hits.push(HitItem {
+                    rect: open_btn,
+                    action: HitAction::OpenUpdateWindow,
+                    scrollable: true,
+                });
+                y += 138.0;
+
+                y = self.draw_toggle_row(
+                    ctx,
+                    content_left,
+                    y,
+                    w,
+                    "Automatisch controleren op updates bij opstarten",
+                    self.settings.check_for_updates_on_startup,
+                    HitAction::ToggleCheckUpdates,
+                    dark,
+                    fg,
+                    card_bg,
+                    card_rim,
+                );
+
+                // Release-informatie previewkaart
+                let notes_text = last_check
+                    .as_ref()
+                    .and_then(|r| r.info.as_ref())
+                    .map(|i| i.release_notes.clone())
+                    .unwrap_or_else(|| {
+                        "Klik op 'Controleren op updates' om de nieuwste release-informatie van GitHub op te halen.".to_string()
+                    });
+                let wrapped = wrap_plain_lines(&notes_text, 74);
+                let preview_lines: Vec<String> = wrapped.into_iter().take(12).collect();
+                let notes_h = (48.0 + preview_lines.len() as f32 * 19.0).max(96.0);
+                let notes_card = rect_f(content_left, y, content_right, y + notes_h);
+                self.draw_card(ctx, notes_card, card_bg, card_rim);
+                draw_text_line(
+                    ctx,
+                    &self.section_fmt,
+                    "Laatste release-informatie",
+                    rect_f(content_left + 16.0, y + 10.0, content_right - 16.0, y + 30.0),
+                    fg,
+                );
+                let mut ly = y + 36.0;
+                for line in &preview_lines {
+                    draw_text_line(
+                        ctx,
+                        &self.small_fmt,
+                        line,
+                        rect_f(content_left + 16.0, ly, content_right - 16.0, ly + 18.0),
+                        muted,
+                    );
+                    ly += 19.0;
+                }
+                y += notes_h + 12.0;
             }
         }
 
@@ -1169,6 +1331,17 @@ impl SettingsState {
                 HitAction::ToggleStartWithWindows => {
                     update_settings(|s| s.start_with_windows = !s.start_with_windows);
                 }
+                HitAction::ToggleCheckUpdates => {
+                    update_settings(|s| {
+                        s.check_for_updates_on_startup = !s.check_for_updates_on_startup;
+                    });
+                }
+                HitAction::CheckForUpdates => {
+                    check_for_updates_async(false);
+                }
+                HitAction::OpenUpdateWindow => {
+                    open_update_window();
+                }
                 HitAction::ResetDefaults => {
                     update_settings(|s| *s = DockSettings::default().sanitize());
                 }
@@ -1182,6 +1355,33 @@ impl SettingsState {
             return;
         }
     }
+}
+
+fn wrap_plain_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out.push(cur);
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
 }
 
 unsafe extern "system" fn settings_wnd_proc(
@@ -1298,20 +1498,22 @@ unsafe extern "system" fn settings_wnd_proc(
     {
       path: 'src/render/d2d_popovers.rs',
       language: 'rust',
-      summary: 'Zwevend Liquid Glass MacDock Startmenu, Spotlight (Alt+Space), App-kiezer (met Bladeren-dialoog) en zwevende Dock-tooltip pill',
+      summary: 'Zwevend Liquid Glass MacDock Startmenu, Spotlight (Alt+Space), App-kiezer, Update-dialoog met release-informatie en zwevende Dock-tooltip pill',
       content: `use crate::dock_engine::{
     evaluate_spotlight_expression, score_spotlight_match, StartMenuCategory,
 };
 use crate::render::glass::{
-    draw_liquid_glass_panel, draw_tahoe_window_surface, draw_text_line, make_text_format,
-    rect_contains, rect_f, rgba, D2dSurface,
+    draw_gradient_tile, draw_liquid_glass_panel, draw_tahoe_window_surface, draw_text_line,
+    make_text_format, rect_contains, rect_f, rgba, D2dSurface,
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    browse_and_pin_app, current_settings, on_app_picker_closed, on_spotlight_closed,
-    on_start_menu_closed, open_settings_window, pin_app_path, restore_taskbar_emergency,
-    toggle_hide_taskbar, toggle_start_favorite, WM_APP_SETTINGS_CHANGED,
+    browse_and_pin_app, check_for_updates_async, current_settings, dismiss_update_version,
+    on_app_picker_closed, on_spotlight_closed, on_start_menu_closed, on_update_window_closed,
+    open_settings_window, pin_app_path, restore_taskbar_emergency, start_in_app_update,
+    toggle_hide_taskbar, toggle_start_favorite, update_status_snapshot, WM_APP_SETTINGS_CHANGED,
 };
+use crate::updater::{is_allowed_github_url, GITHUB_RELEASES_PAGE_URL};
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
 use crate::win32::shell_launch::{
@@ -1910,11 +2112,11 @@ unsafe extern "system" fn start_menu_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                    if ch == '\u{08}' {
+                    if ch == '\\u{08}' {
                         st.query.pop();
                         st.scroll_y = 0.0;
                         st.render();
-                    } else if ch == '\u{1b}' {
+                    } else if ch == '\\u{1b}' {
                         let _ = DestroyWindow(hwnd);
                     } else if !ch.is_control() && st.query.len() < 48 {
                         st.query.push(ch);
@@ -2367,11 +2569,11 @@ unsafe extern "system" fn app_picker_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                    if ch == '\u{08}' {
+                    if ch == '\\u{08}' {
                         st.query.pop();
                         st.scroll_y = 0.0;
                         st.render();
-                    } else if ch == '\u{1b}' {
+                    } else if ch == '\\u{1b}' {
                         let _ = DestroyWindow(hwnd);
                     } else if !ch.is_control() && st.query.len() < 48 {
                         st.query.push(ch);
@@ -2615,6 +2817,7 @@ enum SpotlightExec {
     SysSleep,
     SysLock,
     SysSettings,
+    SysCheckUpdates,
     SysToggleTaskbar,
     SysRestoreTaskbar,
     SysTrash,
@@ -2899,6 +3102,12 @@ impl SpotlightState {
                     SpotlightExec::SysSettings,
                 ),
                 (
+                    "Controleren op updates",
+                    "Nieuwe MacDock-versie en release-informatie bekijken",
+                    "update updates nieuwe versie release download",
+                    SpotlightExec::SysCheckUpdates,
+                ),
+                (
                     "Windows-taakbalk tonen / verbergen",
                     "Schakel de Windows 11-taakbalk in of uit",
                     "taakbalk taskbar toggle verbergen tonen",
@@ -3165,6 +3374,10 @@ impl SpotlightState {
                 open_settings_window();
                 true
             }
+            SpotlightExec::SysCheckUpdates => {
+                check_for_updates_async(true);
+                true
+            }
             SpotlightExec::SysToggleTaskbar => {
                 toggle_hide_taskbar();
                 true
@@ -3336,6 +3549,758 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             }
             on_spotlight_closed();
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+// ============================================================================
+// 5. TAHOE LIQUID GLASS UPDATE MELDING & RELEASE-INFORMATIE VENSTER
+// ============================================================================
+
+const UP_W: f32 = 560.0;
+const UP_H: f32 = 500.0;
+const UP_NOTES_TOP: f32 = 136.0;
+const UP_NOTES_BOTTOM: f32 = 382.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UpdateBtnAction {
+    Close,
+    CheckNow,
+    InstallNow,
+    OpenGitHub,
+    SkipVersion,
+}
+
+struct UpdateWindowState {
+    hwnd: HWND,
+    dpi_scale: f64,
+    settings: DockSettings,
+    surface: D2dSurface,
+    title_fmt: IDWriteTextFormat,
+    sub_fmt: IDWriteTextFormat,
+    section_fmt: IDWriteTextFormat,
+    body_fmt: IDWriteTextFormat,
+    center_fmt: IDWriteTextFormat,
+    badge_fmt: IDWriteTextFormat,
+    scroll_y: f32,
+    max_scroll: f32,
+    close_rect: D2D_RECT_F,
+    hits: Vec<(D2D_RECT_F, UpdateBtnAction)>,
+}
+
+pub struct TahoeUpdateWindow {
+    hwnd: HWND,
+}
+
+impl TahoeUpdateWindow {
+    pub fn create(settings: DockSettings) -> Result<Self> {
+        unsafe {
+            let hinstance = GetModuleHandleW(None)?;
+            let class_name = w!("MacDockRustTahoeUpdateWindow");
+            let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(update_wnd_proc),
+                hInstance: hinstance.into(),
+                hCursor: arrow,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassExW(&wc);
+
+            let monitors = enumerate_monitors();
+            let primary = monitors
+                .iter()
+                .find(|m| m.is_primary)
+                .or_else(|| monitors.first());
+            let dpi_scale = primary
+                .map(|m| (m.dpi_scale_percent as f64 / 100.0).max(1.0))
+                .unwrap_or(1.0);
+            let w_px = (UP_W as f64 * dpi_scale).round() as i32;
+            let h_px = (UP_H as f64 * dpi_scale).round() as i32;
+            let (pos_x, pos_y) = if let Some(m) = primary {
+                (
+                    m.work_area.left + (m.work_area.width - w_px) / 2,
+                    m.work_area.top + (m.work_area.height - h_px) / 2,
+                )
+            } else {
+                (220, 120)
+            };
+
+            let hwnd = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                class_name,
+                w!("MacDock Update"),
+                WS_POPUP,
+                pos_x,
+                pos_y,
+                w_px,
+                h_px,
+                None,
+                None,
+                hinstance,
+                None,
+            )?;
+
+            let surface = D2dSurface::create(hwnd, w_px as u32, h_px as u32, dpi_scale)?;
+            let title_fmt =
+                make_text_format(&surface.dwrite, 16.5, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let sub_fmt =
+                make_text_format(&surface.dwrite, 11.5, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let section_fmt =
+                make_text_format(&surface.dwrite, 12.2, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let body_fmt =
+                make_text_format(&surface.dwrite, 12.0, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let center_fmt =
+                make_text_format(&surface.dwrite, 12.0, 1, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let badge_fmt =
+                make_text_format(&surface.dwrite, 10.5, 2, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            let mut st = Box::new(UpdateWindowState {
+                hwnd,
+                dpi_scale,
+                settings,
+                surface,
+                title_fmt,
+                sub_fmt,
+                section_fmt,
+                body_fmt,
+                center_fmt,
+                badge_fmt,
+                scroll_y: 0.0,
+                max_scroll: 0.0,
+                close_rect: rect_f(UP_W - 44.0, 14.0, UP_W - 16.0, 42.0),
+                hits: Vec::new(),
+            });
+
+            st.apply_backdrop();
+            st.render();
+
+            let raw = Box::into_raw(st);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetForegroundWindow(hwnd);
+            Ok(Self { hwnd })
+        }
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    pub fn focus(hwnd: HWND) {
+        unsafe {
+            if !hwnd.0.is_null() && IsWindow(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+    }
+}
+
+impl Drop for TahoeUpdateWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.0.is_null() && IsWindow(self.hwnd).as_bool() {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+fn wrap_update_notes_lines(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in trimmed.split_whitespace() {
+            if cur.is_empty() {
+                cur.push_str(word);
+            } else if cur.chars().count() + 1 + word.chars().count() <= max_chars {
+                cur.push(' ');
+                cur.push_str(word);
+            } else {
+                out.push(cur);
+                cur = word.to_string();
+            }
+        }
+        if !cur.is_empty() {
+            out.push(cur);
+        }
+    }
+    out
+}
+
+impl UpdateWindowState {
+    unsafe fn apply_backdrop(&self) {
+        let tint = resolve_tint_rgb(
+            &self.settings.dock_tint,
+            &self.settings.custom_tint_hex,
+            self.settings.dark_mode,
+        );
+        apply_window_backdrop(
+            self.hwnd,
+            BackdropMode::CrystalAcrylic,
+            &self.settings.glass_material,
+            self.settings.dark_mode,
+            true,
+            tint,
+        );
+    }
+
+    unsafe fn render(&mut self) {
+        self.hits.clear();
+        let ctx = &self.surface.d2d_context;
+        let dark = self.settings.dark_mode;
+        let fg = if dark {
+            rgba(0.96, 0.98, 1.0, 0.97)
+        } else {
+            rgba(0.06, 0.09, 0.16, 0.96)
+        };
+        let muted = if dark {
+            rgba(0.76, 0.85, 0.95, 0.78)
+        } else {
+            rgba(0.24, 0.30, 0.40, 0.80)
+        };
+        let card_bg = if dark {
+            rgba(1.0, 1.0, 1.0, 0.075)
+        } else {
+            rgba(1.0, 1.0, 1.0, 0.56)
+        };
+        let card_rim = if dark {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba(0.10, 0.16, 0.28, 0.14)
+        };
+
+        let (last_check, checking, installing, pct, status_msg) = update_status_snapshot();
+        let info_opt = last_check
+            .as_ref()
+            .filter(|r| r.success)
+            .and_then(|r| r.info.clone());
+        let has_update = info_opt.as_ref().map(|i| i.is_newer).unwrap_or(false);
+
+        ctx.BeginDraw();
+        ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, UP_W, UP_H), 18.0, dark, true);
+
+        // Header: gem-badge + titel + sluitknop
+        draw_gradient_tile(
+            ctx,
+            rect_f(20.0, 18.0, 56.0, 54.0),
+            11.0,
+            rgba(0.06, 0.65, 0.91, 0.98),
+            rgba(0.38, 0.46, 0.96, 0.98),
+        );
+        draw_text_line(
+            ctx,
+            &self.center_fmt,
+            "↓",
+            rect_f(20.0, 18.0, 56.0, 54.0),
+            rgba(1.0, 1.0, 1.0, 0.98),
+        );
+
+        let header_title = if has_update {
+            "Update beschikbaar voor MacDock"
+        } else if checking {
+            "Controleren op updates..."
+        } else {
+            "MacDock Updates"
+        };
+        draw_text_line(
+            ctx,
+            &self.title_fmt,
+            header_title,
+            rect_f(68.0, 16.0, UP_W - 56.0, 40.0),
+            fg,
+        );
+
+        let sub_line = if let Some(ref info) = info_opt {
+            if info.published_at.is_empty() {
+                info.release_title.clone()
+            } else {
+                format!("{}   •   Uitgebracht op {}", info.release_title, info.published_at)
+            }
+        } else {
+            format!("Geïnstalleerde versie: v{}", crate::APP_VERSION)
+        };
+        draw_text_line(
+            ctx,
+            &self.sub_fmt,
+            &sub_line,
+            rect_f(68.0, 39.0, UP_W - 56.0, 58.0),
+            muted,
+        );
+
+        // Sluitknop
+        if let Ok(cb) = ctx.CreateSolidColorBrush(&card_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: self.close_rect,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                &cb,
+            );
+        }
+        draw_text_line(ctx, &self.center_fmt, "×", self.close_rect, fg);
+        if !installing {
+            self.hits.push((self.close_rect, UpdateBtnAction::Close));
+        }
+
+        // Versie-badges (Huidige versie -> Nieuwste versie)
+        let cur_pill = rect_f(20.0, 72.0, 198.0, 100.0);
+        if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: cur_pill,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                },
+                &b,
+            );
+        }
+        let cur_lbl = format!("Huidig: v{}", crate::APP_VERSION);
+        draw_text_line(ctx, &self.badge_fmt, &cur_lbl, cur_pill, muted);
+
+        draw_text_line(
+            ctx,
+            &self.center_fmt,
+            "→",
+            rect_f(202.0, 72.0, 224.0, 100.0),
+            muted,
+        );
+
+        let new_pill = rect_f(228.0, 72.0, 424.0, 100.0);
+        let new_lbl = if let Some(ref info) = info_opt {
+            if info.is_newer {
+                format!("Nieuw: v{}", info.version)
+            } else {
+                format!("Up-to-date (v{})", info.version)
+            }
+        } else {
+            "GitHub Releases".to_string()
+        };
+        if has_update {
+            draw_gradient_tile(
+                ctx,
+                new_pill,
+                9.0,
+                rgba(0.06, 0.65, 0.91, 0.92),
+                rgba(0.15, 0.42, 0.92, 0.92),
+            );
+            draw_text_line(
+                ctx,
+                &self.badge_fmt,
+                &new_lbl,
+                new_pill,
+                rgba(1.0, 1.0, 1.0, 0.98),
+            );
+        } else {
+            if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: new_pill,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    },
+                    &b,
+                );
+            }
+            draw_text_line(ctx, &self.badge_fmt, &new_lbl, new_pill, fg);
+        }
+
+        // Sectietitel Release-informatie
+        draw_text_line(
+            ctx,
+            &self.section_fmt,
+            "Release-informatie (wat is er nieuw)",
+            rect_f(20.0, 110.0, UP_W - 20.0, 130.0),
+            fg,
+        );
+
+        // Scrollbare release notes glas-kaart
+        let notes_box = rect_f(20.0, UP_NOTES_TOP, UP_W - 20.0, UP_NOTES_BOTTOM);
+        if let Ok(nb) = ctx.CreateSolidColorBrush(&card_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: notes_box,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                },
+                &nb,
+            );
+        }
+        if let Ok(rb) = ctx.CreateSolidColorBrush(&card_rim, None) {
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: notes_box,
+                    radiusX: 12.0,
+                    radiusY: 12.0,
+                },
+                &rb,
+                1.0,
+                None,
+            );
+        }
+
+        let notes_source = if let Some(ref info) = info_opt {
+            info.release_notes.clone()
+        } else if checking {
+            "Release-informatie ophalen van GitHub...".to_string()
+        } else if let Some(ref res) = last_check {
+            res.error_message
+                .clone()
+                .unwrap_or_else(|| "Geen release-informatie beschikbaar.".to_string())
+        } else {
+            "Klik op 'Opnieuw controleren' om de nieuwste release-informatie op te halen.".to_string()
+        };
+
+        let wrapped = wrap_update_notes_lines(&notes_source, 66);
+        let clip_r = rect_f(28.0, UP_NOTES_TOP + 8.0, UP_W - 34.0, UP_NOTES_BOTTOM - 8.0);
+        ctx.PushAxisAlignedClip(&clip_r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let line_h = 20.0f32;
+        let mut y = UP_NOTES_TOP + 12.0 - self.scroll_y;
+        for line in &wrapped {
+            if y + line_h >= UP_NOTES_TOP && y <= UP_NOTES_BOTTOM {
+                let is_bullet = line.starts_with("• ");
+                draw_text_line(
+                    ctx,
+                    &self.body_fmt,
+                    line,
+                    rect_f(32.0, y, UP_W - 38.0, y + line_h),
+                    if is_bullet { fg } else { muted },
+                );
+            }
+            y += line_h;
+        }
+        ctx.PopAxisAlignedClip();
+
+        let total_notes_h = wrapped.len() as f32 * line_h + 16.0;
+        let vis_notes_h = (UP_NOTES_BOTTOM - UP_NOTES_TOP - 16.0).max(1.0);
+        self.max_scroll = (total_notes_h - vis_notes_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+
+        if self.max_scroll > 1.0 {
+            let ratio = (vis_notes_h / total_notes_h).clamp(0.16, 0.9);
+            let thumb_h = vis_notes_h * ratio;
+            let thumb_y =
+                UP_NOTES_TOP + 8.0 + (vis_notes_h - thumb_h) * (self.scroll_y / self.max_scroll);
+            let thumb_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.28)
+            } else {
+                rgba(0.10, 0.16, 0.28, 0.24)
+            };
+            if let Ok(tb) = ctx.CreateSolidColorBrush(&thumb_col, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(UP_W - 29.0, thumb_y, UP_W - 25.0, thumb_y + thumb_h),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &tb,
+                );
+            }
+        }
+
+        // Statusregel + voortgangsbalk
+        let status_txt = if !status_msg.is_empty() {
+            status_msg
+        } else if has_update {
+            "Download wordt geverifieerd via HTTPS en SHA-256 voordat MacDock herstart.".to_string()
+        } else {
+            format!("MacDock Rust v{} is actueel.", crate::APP_VERSION)
+        };
+        draw_text_line(
+            ctx,
+            &self.sub_fmt,
+            &status_txt,
+            rect_f(22.0, 392.0, UP_W - 22.0, 412.0),
+            muted,
+        );
+
+        let track_r = rect_f(22.0, 416.0, UP_W - 22.0, 424.0);
+        if let Ok(tb) = ctx.CreateSolidColorBrush(&card_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: track_r,
+                    radiusX: 4.0,
+                    radiusY: 4.0,
+                },
+                &tb,
+            );
+        }
+        if installing || pct > 0 {
+            let frac = (pct as f32 / 100.0).clamp(0.04, 1.0);
+            let fill_r = rect_f(
+                track_r.left,
+                track_r.top,
+                track_r.left + (track_r.right - track_r.left) * frac,
+                track_r.bottom,
+            );
+            draw_gradient_tile(
+                ctx,
+                fill_r,
+                4.0,
+                rgba(0.22, 0.74, 0.97, 0.98),
+                rgba(0.24, 0.51, 0.96, 0.98),
+            );
+        }
+
+        // Voettekst actieknoppen
+        let btn_y1 = 442.0;
+        let btn_y2 = 478.0;
+
+        let gh_btn = rect_f(20.0, btn_y1, 142.0, btn_y2);
+        if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: gh_btn,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                },
+                &b,
+            );
+        }
+        draw_text_line(ctx, &self.center_fmt, "Release op GitHub", gh_btn, fg);
+        self.hits.push((gh_btn, UpdateBtnAction::OpenGitHub));
+
+        if has_update && !installing {
+            let skip_btn = rect_f(150.0, btn_y1, 232.0, btn_y2);
+            if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: skip_btn,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    },
+                    &b,
+                );
+            }
+            draw_text_line(ctx, &self.center_fmt, "Overslaan", skip_btn, muted);
+            self.hits.push((skip_btn, UpdateBtnAction::SkipVersion));
+        }
+
+        if has_update {
+            let later_btn = rect_f(296.0, btn_y1, 376.0, btn_y2);
+            if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: later_btn,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    },
+                    &b,
+                );
+            }
+            draw_text_line(ctx, &self.center_fmt, "Later", later_btn, fg);
+            if !installing {
+                self.hits.push((later_btn, UpdateBtnAction::Close));
+            }
+
+            let upd_btn = rect_f(386.0, btn_y1, UP_W - 20.0, btn_y2);
+            let upd_lbl = if installing {
+                format!("Updaten ({}%)...", pct)
+            } else {
+                "Nu updaten".to_string()
+            };
+            draw_gradient_tile(
+                ctx,
+                upd_btn,
+                9.0,
+                if installing {
+                    rgba(0.38, 0.46, 0.56, 0.85)
+                } else {
+                    rgba(0.06, 0.65, 0.91, 0.98)
+                },
+                if installing {
+                    rgba(0.30, 0.36, 0.46, 0.85)
+                } else {
+                    rgba(0.15, 0.39, 0.92, 0.98)
+                },
+            );
+            draw_text_line(
+                ctx,
+                &self.center_fmt,
+                &upd_lbl,
+                upd_btn,
+                rgba(1.0, 1.0, 1.0, 0.98),
+            );
+            if !installing {
+                self.hits.push((upd_btn, UpdateBtnAction::InstallNow));
+            }
+        } else {
+            let recheck_btn = rect_f(266.0, btn_y1, 434.0, btn_y2);
+            draw_gradient_tile(
+                ctx,
+                recheck_btn,
+                9.0,
+                rgba(0.06, 0.65, 0.91, 0.92),
+                rgba(0.15, 0.39, 0.92, 0.92),
+            );
+            draw_text_line(
+                ctx,
+                &self.center_fmt,
+                if checking {
+                    "Controleren..."
+                } else {
+                    "Opnieuw controleren"
+                },
+                recheck_btn,
+                rgba(1.0, 1.0, 1.0, 0.98),
+            );
+            if !checking && !installing {
+                self.hits.push((recheck_btn, UpdateBtnAction::CheckNow));
+            }
+
+            let close_btn = rect_f(444.0, btn_y1, UP_W - 20.0, btn_y2);
+            if let Ok(b) = ctx.CreateSolidColorBrush(&card_bg, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: close_btn,
+                        radiusX: 9.0,
+                        radiusY: 9.0,
+                    },
+                    &b,
+                );
+            }
+            draw_text_line(ctx, &self.center_fmt, "Sluiten", close_btn, fg);
+            self.hits.push((close_btn, UpdateBtnAction::Close));
+        }
+
+        let _ = ctx.EndDraw(None, None);
+        self.surface.present();
+    }
+}
+
+unsafe extern "system" fn update_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut UpdateWindowState;
+    match msg {
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+                    let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+                    let lx = (sx - rc.left) as f32 / st.dpi_scale as f32;
+                    let ly = (sy - rc.top) as f32 / st.dpi_scale as f32;
+                    if ly <= 64.0 && !rect_contains(st.close_rect, lx, ly) {
+                        return LRESULT(2);
+                    }
+                }
+            }
+            LRESULT(1)
+        }
+        WM_SETCURSOR => {
+            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                SetCursor(arrow);
+            }
+            LRESULT(1)
+        }
+        WM_PAINT => {
+            let _ = ValidateRect(hwnd, None);
+            if !ptr.is_null() {
+                (*ptr).render();
+            }
+            LRESULT(0)
+        }
+        WM_APP_SETTINGS_CHANGED => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.settings = current_settings();
+                st.apply_backdrop();
+                st.render();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let delta = ((wparam.0 >> 16) as i16) as f32;
+                st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, st.max_scroll);
+                st.render();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == VK_ESCAPE.0 as usize {
+                let (_, _, installing, _, _) = update_status_snapshot();
+                if !installing {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                let hits = st.hits.clone();
+                for (r, act) in hits {
+                    if rect_contains(r, x, y) {
+                        match act {
+                            UpdateBtnAction::Close => {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            UpdateBtnAction::CheckNow => {
+                                check_for_updates_async(true);
+                            }
+                            UpdateBtnAction::InstallNow => {
+                                start_in_app_update();
+                            }
+                            UpdateBtnAction::OpenGitHub => {
+                                let (last_check, _, _, _, _) = update_status_snapshot();
+                                let url = last_check
+                                    .and_then(|r| r.info)
+                                    .map(|i| i.html_url)
+                                    .filter(|u| is_allowed_github_url(u))
+                                    .unwrap_or_else(|| GITHUB_RELEASES_PAGE_URL.to_string());
+                                launch_target(&url, None, None);
+                            }
+                            UpdateBtnAction::SkipVersion => {
+                                let (last_check, _, _, _, _) = update_status_snapshot();
+                                if let Some(ver) = last_check.and_then(|r| r.info).map(|i| i.version)
+                                {
+                                    dismiss_update_version(&ver);
+                                }
+                                let _ = DestroyWindow(hwnd);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let (_, _, installing, _, _) = update_status_snapshot();
+            if !installing {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            if !ptr.is_null() {
+                let _ = Box::from_raw(ptr);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+            on_update_window_closed();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

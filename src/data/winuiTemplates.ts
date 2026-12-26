@@ -89,6 +89,7 @@ echo [1/3] MacDock.exe maken met ingebouwde Windows-onderdelen...
   /out:"%INSTALL_DIR%\\MacDock.exe" ^
   /r:"%FW%\\System.dll" ^
   /r:"%FW%\\System.Core.dll" ^
+  /r:"%FW%\\System.Xml.dll" ^
   /r:"%FW%\\System.Drawing.dll" ^
   /r:"%FW%\\System.Windows.Forms.dll" ^
   /r:"%FW%\\System.Xaml.dll" ^
@@ -150,11 +151,14 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Serialization;
 using System.Runtime.Serialization.Json;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
@@ -173,17 +177,23 @@ using WinForms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("MacDock voor Windows 11")]
 [assembly: AssemblyProduct("MacDock")]
-[assembly: AssemblyVersion("0.3.0.0")]
-[assembly: AssemblyFileVersion("0.3.0.0")]
-[assembly: AssemblyInformationalVersion("0.3.0")]
+[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.4.0.0")]
+[assembly: AssemblyInformationalVersion("0.4.0")]
 
 namespace MacDock.Native
 {
     public static class AppMetadata
     {
-        public const string Version = "0.3.0";
+        public const string Version = "0.4.0";
         public const string SingleInstanceMutexName = "Local\\\\MacDock_SingleInstance_Mutex_v1";
         public const string ActivateMessageName = "MacDock_ActivateExistingInstance_v1";
+        public const string GitHubOwner = "MisterVerhoef";
+        public const string GitHubRepo = "MacDock";
+        public const string ReleasesApiUrl = "https://api.github.com/repos/MisterVerhoef/MacDock/releases/latest";
+        public const string ReleasesPageUrl = "https://github.com/MisterVerhoef/MacDock/releases";
+        public const string AssetFileName = "MacDock.exe";
+        public const string ChecksumsAssetName = "SHA256SUMS.txt";
     }
     public enum DockItemKind
     {
@@ -302,6 +312,9 @@ namespace MacDock.Native
         [DataMember] public bool UseMacDockStartMenu { get; set; }
         [DataMember] public bool DuckDockForWindowsShellOverlays { get; set; }
         [DataMember] public List<string> StartMenuFavoriteKeys { get; set; }
+        [DataMember] public bool HasUpdateV6 { get; set; }
+        [DataMember] public bool CheckForUpdatesOnStartup { get; set; }
+        [DataMember] public string DismissedUpdateVersion { get; set; }
 
         public DockSettings()
         {
@@ -343,6 +356,9 @@ namespace MacDock.Native
             UseMacDockStartMenu = true;
             DuckDockForWindowsShellOverlays = true;
             StartMenuFavoriteKeys = new List<string>();
+            HasUpdateV6 = true;
+            CheckForUpdatesOnStartup = true;
+            DismissedUpdateVersion = string.Empty;
         }
     }
 
@@ -578,6 +594,16 @@ namespace MacDock.Native
                 input.HasStartOverlayV5 = true;
                 input.UseMacDockStartMenu = true;
                 input.DuckDockForWindowsShellOverlays = true;
+            }
+            if (!input.HasUpdateV6)
+            {
+                input.HasUpdateV6 = true;
+                input.CheckForUpdatesOnStartup = true;
+                input.DismissedUpdateVersion = string.Empty;
+            }
+            if (input.DismissedUpdateVersion == null)
+            {
+                input.DismissedUpdateVersion = string.Empty;
             }
             List<string> cleanFavs = new List<string>();
             HashSet<string> seenFavs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -2765,6 +2791,581 @@ ${seededPinsNativeCSharp}
         }
     }
 
+    [DataContract]
+    public sealed class GitHubAssetDto
+    {
+        [DataMember(Name = "name")] public string Name { get; set; }
+        [DataMember(Name = "browser_download_url")] public string BrowserDownloadUrl { get; set; }
+        [DataMember(Name = "size")] public long Size { get; set; }
+    }
+
+    [DataContract]
+    public sealed class GitHubReleaseDto
+    {
+        [DataMember(Name = "tag_name")] public string TagName { get; set; }
+        [DataMember(Name = "name")] public string Name { get; set; }
+        [DataMember(Name = "body")] public string Body { get; set; }
+        [DataMember(Name = "html_url")] public string HtmlUrl { get; set; }
+        [DataMember(Name = "published_at")] public string PublishedAt { get; set; }
+        [DataMember(Name = "assets")] public List<GitHubAssetDto> Assets { get; set; }
+    }
+
+    public sealed class UpdateInfo
+    {
+        public string Version;
+        public string TagName;
+        public string ReleaseTitle;
+        public string ReleaseNotes;
+        public string PublishedAt;
+        public string HtmlUrl;
+        public string DownloadUrl;
+        public string ChecksumsUrl;
+        public long AssetSize;
+        public bool IsNewer;
+    }
+
+    public sealed class UpdateCheckResult
+    {
+        public bool Success;
+        public string ErrorMessage;
+        public UpdateInfo Info;
+        public DateTime CheckedAtUtc;
+    }
+
+    public static class UpdateService
+    {
+        private const int MinExeBytes = 50 * 1024;
+        private const int MaxExeBytes = 50 * 1024 * 1024;
+        private const int MaxMetaBytes = 2 * 1024 * 1024;
+        private static readonly string[] AllowedHosts = new string[]
+        {
+            "api.github.com",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "github-releases.githubusercontent.com"
+        };
+
+        public static void CleanupOldExecutableSafe()
+        {
+            try
+            {
+                string currentExe = GetCurrentExecutablePath();
+                if (string.IsNullOrWhiteSpace(currentExe)) return;
+                string oldExe = currentExe + ".old";
+                if (File.Exists(oldExe))
+                {
+                    File.Delete(oldExe);
+                }
+            }
+            catch
+            {
+                // Stil overslaan als bestand tijdelijk nog wordt losgelaten
+            }
+        }
+
+        public static string GetCurrentExecutablePath()
+        {
+            try
+            {
+                Process proc = Process.GetCurrentProcess();
+                if (proc != null && proc.MainModule != null && !string.IsNullOrWhiteSpace(proc.MainModule.FileName))
+                {
+                    return proc.MainModule.FileName;
+                }
+            }
+            catch { }
+            try
+            {
+                return Assembly.GetExecutingAssembly().Location;
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        public static bool IsAllowedGitHubUrl(string url)
+        {
+            if (string.IsNullOrWhiteSpace(url)) return false;
+            Uri uri;
+            if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri)) return false;
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) return false;
+            string host = uri.Host ?? string.Empty;
+            for (int i = 0; i < AllowedHosts.Length; i++)
+            {
+                if (string.Equals(host, AllowedHosts[i], StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        public static bool TryParseSemVer(string raw, out int major, out int minor, out int patch)
+        {
+            major = 0;
+            minor = 0;
+            patch = 0;
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            string clean = raw.Trim();
+            if (clean.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean.Substring(1);
+            }
+            int dashIdx = clean.IndexOf('-');
+            if (dashIdx > 0) clean = clean.Substring(0, dashIdx);
+            int plusIdx = clean.IndexOf('+');
+            if (plusIdx > 0) clean = clean.Substring(0, plusIdx);
+
+            string[] parts = clean.Split('.');
+            if (parts.Length < 2 || parts.Length > 4) return false;
+            if (!int.TryParse(parts[0], out major) || major < 0) return false;
+            if (!int.TryParse(parts[1], out minor) || minor < 0) return false;
+            if (parts.Length >= 3)
+            {
+                if (!int.TryParse(parts[2], out patch) || patch < 0) return false;
+            }
+            return true;
+        }
+
+        public static bool IsRemoteNewer(string currentVersion, string remoteVersion)
+        {
+            int cMaj, cMin, cPat;
+            int rMaj, rMin, rPat;
+            if (!TryParseSemVer(currentVersion, out cMaj, out cMin, out cPat)) return false;
+            if (!TryParseSemVer(remoteVersion, out rMaj, out rMin, out rPat)) return false;
+            if (rMaj != cMaj) return rMaj > cMaj;
+            if (rMin != cMin) return rMin > cMin;
+            return rPat > cPat;
+        }
+
+        public static string ExtractVersionFromRelease(GitHubReleaseDto dto)
+        {
+            if (dto == null) return string.Empty;
+            int maj, min, pat;
+            if (TryParseSemVer(dto.TagName, out maj, out min, out pat))
+            {
+                return maj + "." + min + "." + pat;
+            }
+            if (!string.IsNullOrWhiteSpace(dto.Body))
+            {
+                Match marker = Regex.Match(dto.Body, "macdock-version:\\\\s*v?(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)", RegexOptions.IgnoreCase);
+                if (marker.Success && TryParseSemVer(marker.Groups[1].Value, out maj, out min, out pat))
+                {
+                    return maj + "." + min + "." + pat;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(dto.Name))
+            {
+                Match titleVer = Regex.Match(dto.Name, "\\\\bv(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)\\\\b", RegexOptions.IgnoreCase);
+                if (titleVer.Success && TryParseSemVer(titleVer.Groups[1].Value, out maj, out min, out pat))
+                {
+                    return maj + "." + min + "." + pat;
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(dto.Body))
+            {
+                Match bodyVer = Regex.Match(dto.Body, "\\\\bv(\\\\d+\\\\.\\\\d+\\\\.\\\\d+)\\\\b", RegexOptions.IgnoreCase);
+                if (bodyVer.Success && TryParseSemVer(bodyVer.Groups[1].Value, out maj, out min, out pat))
+                {
+                    return maj + "." + min + "." + pat;
+                }
+            }
+            return string.Empty;
+        }
+
+        public static string FormatReleaseNotes(string rawBody)
+        {
+            if (string.IsNullOrWhiteSpace(rawBody))
+            {
+                return "Geen aanvullende release-informatie beschikbaar voor deze versie.";
+            }
+
+            string noComments = Regex.Replace(rawBody, "<!--.*?-->", string.Empty, RegexOptions.Singleline);
+            string[] lines = noComments.Replace("\\r\\n", "\\n").Replace('\\r', '\\n').Split('\\n');
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length == 0)
+                {
+                    if (sb.Length > 0 && !sb.ToString().EndsWith("\\r\\n\\r\\n"))
+                    {
+                        sb.AppendLine();
+                    }
+                    continue;
+                }
+                if (line.StartsWith("### "))
+                {
+                    line = line.Substring(4).Trim();
+                }
+                else if (line.StartsWith("## "))
+                {
+                    line = line.Substring(3).Trim();
+                }
+                else if (line.StartsWith("# "))
+                {
+                    line = line.Substring(2).Trim();
+                }
+                else if (line.StartsWith("- ") || line.StartsWith("* "))
+                {
+                    line = "• " + line.Substring(2).Trim();
+                }
+
+                line = line.Replace("**", string.Empty).Replace("\`", string.Empty);
+                sb.AppendLine(line);
+            }
+            string formatted = sb.ToString().Trim();
+            return string.IsNullOrWhiteSpace(formatted)
+                ? "Geen aanvullende release-informatie beschikbaar voor deze versie."
+                : formatted;
+        }
+
+        public static string FormatPublishedDate(string isoDate)
+        {
+            if (string.IsNullOrWhiteSpace(isoDate)) return string.Empty;
+            DateTime dt;
+            if (DateTime.TryParse(isoDate, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out dt))
+            {
+                try
+                {
+                    return dt.ToLocalTime().ToString("d MMMM yyyy", new CultureInfo("nl-NL"));
+                }
+                catch
+                {
+                    return dt.ToLocalTime().ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                }
+            }
+            return string.Empty;
+        }
+
+        private static void EnsureTls12()
+        {
+            try
+            {
+                ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
+            }
+            catch { }
+        }
+
+        private static byte[] DownloadAllowedBytes(string url, int maxBytes, int timeoutMs, Action<int> onPercent)
+        {
+            EnsureTls12();
+            string currentUrl = url;
+            for (int hop = 0; hop < 6; hop++)
+            {
+                if (!IsAllowedGitHubUrl(currentUrl))
+                {
+                    throw new InvalidOperationException("Onveilige of niet-toegestane download-URL geblokkeerd.");
+                }
+
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(currentUrl);
+                req.Method = "GET";
+                req.AllowAutoRedirect = false;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.UserAgent = "MacDock/" + AppMetadata.Version + " (Windows 11)";
+                req.Accept = "application/vnd.github+json";
+
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    int status = (int)resp.StatusCode;
+                    if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308)
+                    {
+                        string loc = resp.Headers["Location"];
+                        if (string.IsNullOrWhiteSpace(loc))
+                        {
+                            throw new InvalidOperationException("Ongeldige redirect zonder doellocatie.");
+                        }
+                        Uri nextUri;
+                        if (!Uri.TryCreate(new Uri(currentUrl), loc, out nextUri))
+                        {
+                            throw new InvalidOperationException("Ongeldige redirect-URL.");
+                        }
+                        currentUrl = nextUri.AbsoluteUri;
+                        continue;
+                    }
+
+                    if (status < 200 || status >= 300)
+                    {
+                        throw new InvalidOperationException("GitHub gaf HTTP-status " + status + " terug.");
+                    }
+
+                    long expectedLen = resp.ContentLength;
+                    if (expectedLen > maxBytes)
+                    {
+                        throw new InvalidOperationException("Bestand overschrijdt de maximaal toegestane grootte.");
+                    }
+
+                    using (Stream stream = resp.GetResponseStream())
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        byte[] buffer = new byte[32768];
+                        int read;
+                        long total = 0;
+                        int lastPct = -1;
+                        while ((read = stream.Read(buffer, 0, buffer.Length)) > 0)
+                        {
+                            total += read;
+                            if (total > maxBytes)
+                            {
+                                throw new InvalidOperationException("Download overschrijdt de maximaal toegestane grootte.");
+                            }
+                            ms.Write(buffer, 0, read);
+                            if (onPercent != null && expectedLen > 0)
+                            {
+                                int pct = (int)Math.Min(100, (total * 100L) / expectedLen);
+                                if (pct != lastPct)
+                                {
+                                    lastPct = pct;
+                                    onPercent(pct);
+                                }
+                            }
+                        }
+                        if (onPercent != null) onPercent(100);
+                        return ms.ToArray();
+                    }
+                }
+            }
+            throw new InvalidOperationException("Te veel redirects tijdens het downloaden van de update.");
+        }
+
+        public static UpdateCheckResult CheckForUpdates()
+        {
+            UpdateCheckResult res = new UpdateCheckResult();
+            res.CheckedAtUtc = DateTime.UtcNow;
+            try
+            {
+                byte[] jsonBytes = DownloadAllowedBytes(AppMetadata.ReleasesApiUrl, MaxMetaBytes, 12000, null);
+                DataContractJsonSerializer ser = new DataContractJsonSerializer(typeof(GitHubReleaseDto));
+                GitHubReleaseDto dto;
+                using (MemoryStream ms = new MemoryStream(jsonBytes))
+                {
+                    dto = ser.ReadObject(ms) as GitHubReleaseDto;
+                }
+                if (dto == null)
+                {
+                    res.Success = false;
+                    res.ErrorMessage = "Release-informatie van GitHub kon niet worden gelezen.";
+                    return res;
+                }
+
+                string remoteVersion = ExtractVersionFromRelease(dto);
+                if (string.IsNullOrWhiteSpace(remoteVersion))
+                {
+                    remoteVersion = AppMetadata.Version;
+                }
+
+                string exeUrl = string.Empty;
+                string shaUrl = string.Empty;
+                long exeSize = 0;
+                if (dto.Assets != null)
+                {
+                    foreach (GitHubAssetDto asset in dto.Assets)
+                    {
+                        if (asset == null || string.IsNullOrWhiteSpace(asset.Name)) continue;
+                        if (string.Equals(asset.Name, AppMetadata.AssetFileName, StringComparison.OrdinalIgnoreCase) &&
+                            IsAllowedGitHubUrl(asset.BrowserDownloadUrl))
+                        {
+                            exeUrl = asset.BrowserDownloadUrl;
+                            exeSize = asset.Size;
+                        }
+                        else if (string.Equals(asset.Name, AppMetadata.ChecksumsAssetName, StringComparison.OrdinalIgnoreCase) &&
+                                 IsAllowedGitHubUrl(asset.BrowserDownloadUrl))
+                        {
+                            shaUrl = asset.BrowserDownloadUrl;
+                        }
+                    }
+                }
+
+                UpdateInfo info = new UpdateInfo();
+                info.Version = remoteVersion;
+                info.TagName = dto.TagName ?? "latest";
+                info.ReleaseTitle = string.IsNullOrWhiteSpace(dto.Name) ? ("MacDock v" + remoteVersion) : dto.Name.Trim();
+                info.ReleaseNotes = FormatReleaseNotes(dto.Body);
+                info.PublishedAt = FormatPublishedDate(dto.PublishedAt);
+                info.HtmlUrl = IsAllowedGitHubUrl(dto.HtmlUrl) ? dto.HtmlUrl : AppMetadata.ReleasesPageUrl;
+                info.DownloadUrl = exeUrl;
+                info.ChecksumsUrl = shaUrl;
+                info.AssetSize = exeSize;
+                info.IsNewer = IsRemoteNewer(AppMetadata.Version, remoteVersion);
+
+                res.Success = true;
+                res.Info = info;
+                return res;
+            }
+            catch (Exception ex)
+            {
+                res.Success = false;
+                res.ErrorMessage = "Kan nu niet controleren op updates: " + ex.Message;
+                return res;
+            }
+        }
+
+        public static string ParseSha256ForAsset(string sumsText, string assetFileName)
+        {
+            if (string.IsNullOrWhiteSpace(sumsText) || string.IsNullOrWhiteSpace(assetFileName))
+                return string.Empty;
+
+            string[] lines = sumsText.Replace("\\r\\n", "\\n").Replace('\\r', '\\n').Split('\\n');
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.Length < 66) continue;
+                int splitIdx = line.IndexOfAny(new char[] { ' ', '\\t' });
+                if (splitIdx != 64) continue;
+                string hashPart = line.Substring(0, 64).Trim();
+                string filePart = line.Substring(splitIdx).Trim().TrimStart('*');
+                string fileNameOnly = Path.GetFileName(filePart);
+                if (string.Equals(fileNameOnly, assetFileName, StringComparison.OrdinalIgnoreCase) &&
+                    IsHex64(hashPart))
+                {
+                    return hashPart.ToLowerInvariant();
+                }
+            }
+            return string.Empty;
+        }
+
+        private static bool IsHex64(string value)
+        {
+            if (value == null || value.Length != 64) return false;
+            for (int i = 0; i < value.Length; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
+        }
+
+        public static string ComputeSha256Hex(byte[] data)
+        {
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(data);
+                StringBuilder sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++)
+                {
+                    sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                }
+                return sb.ToString();
+            }
+        }
+
+        public static bool DownloadVerifyAndApplyUpdate(UpdateInfo info, Action<int, string> onProgress, out string installedExePath, out string errorMessage)
+        {
+            installedExePath = string.Empty;
+            errorMessage = string.Empty;
+
+            if (info == null || !IsAllowedGitHubUrl(info.DownloadUrl))
+            {
+                errorMessage = "Geen geldige downloadlink voor MacDock.exe gevonden in deze release.";
+                return false;
+            }
+            if (!IsAllowedGitHubUrl(info.ChecksumsUrl))
+            {
+                errorMessage = "SHA256SUMS.txt ontbreekt in deze release; update wordt uit veiligheidsoverwegingen niet automatisch geïnstalleerd.";
+                return false;
+            }
+
+            string currentExe = GetCurrentExecutablePath();
+            if (string.IsNullOrWhiteSpace(currentExe) || !File.Exists(currentExe))
+            {
+                errorMessage = "Huidige MacDock.exe locatie kon niet worden bepaald.";
+                return false;
+            }
+
+            string dir = Path.GetDirectoryName(currentExe);
+            if (string.IsNullOrWhiteSpace(dir))
+            {
+                errorMessage = "Doelmap van MacDock.exe is ongeldig.";
+                return false;
+            }
+
+            string stagedPath = Path.Combine(dir, "MacDock.update." + Guid.NewGuid().ToString("N") + ".tmp");
+            string backupPath = currentExe + ".old";
+
+            try
+            {
+                if (onProgress != null) onProgress(5, "Beveiligingscheck (SHA256SUMS.txt) ophalen...");
+                byte[] sumsBytes = DownloadAllowedBytes(info.ChecksumsUrl, MaxMetaBytes, 15000, null);
+                string sumsText = Encoding.UTF8.GetString(sumsBytes);
+                string expectedHash = ParseSha256ForAsset(sumsText, AppMetadata.AssetFileName);
+                if (string.IsNullOrWhiteSpace(expectedHash))
+                {
+                    errorMessage = "Geen geldige SHA-256 controlewaarde voor MacDock.exe gevonden in SHA256SUMS.txt.";
+                    return false;
+                }
+
+                if (onProgress != null) onProgress(12, "MacDock v" + info.Version + " downloaden...");
+                byte[] exeBytes = DownloadAllowedBytes(info.DownloadUrl, MaxExeBytes, 60000, delegate(int dlPct)
+                {
+                    if (onProgress != null)
+                    {
+                        int mapped = 12 + (int)Math.Round(dlPct * 0.72);
+                        onProgress(mapped, "MacDock v" + info.Version + " downloaden (" + dlPct + "%)...");
+                    }
+                });
+
+                if (exeBytes.Length < MinExeBytes || exeBytes.Length > MaxExeBytes || exeBytes[0] != 0x4D || exeBytes[1] != 0x5A)
+                {
+                    errorMessage = "Gedownload bestand is geen geldige Windows-executable.";
+                    return false;
+                }
+
+                if (onProgress != null) onProgress(88, "SHA-256 integriteit controleren...");
+                string actualHash = ComputeSha256Hex(exeBytes);
+                if (!string.Equals(actualHash, expectedHash, StringComparison.OrdinalIgnoreCase))
+                {
+                    errorMessage = "SHA-256 controle mislukt. Download wordt niet geïnstalleerd.";
+                    return false;
+                }
+
+                if (onProgress != null) onProgress(94, "Nieuwe versie klaarmaken...");
+                File.WriteAllBytes(stagedPath, exeBytes);
+
+                if (File.Exists(backupPath))
+                {
+                    try { File.Delete(backupPath); } catch { }
+                }
+
+                File.Move(currentExe, backupPath);
+                try
+                {
+                    File.Move(stagedPath, currentExe);
+                }
+                catch
+                {
+                    // Herstel originele versie direct als het verplaatsen mislukt
+                    try
+                    {
+                        if (!File.Exists(currentExe) && File.Exists(backupPath))
+                        {
+                            File.Move(backupPath, currentExe);
+                        }
+                    }
+                    catch { }
+                    throw;
+                }
+
+                if (onProgress != null) onProgress(100, "Update geverifieerd! MacDock wordt opnieuw gestart...");
+                installedExePath = currentExe;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    if (File.Exists(stagedPath)) File.Delete(stagedPath);
+                }
+                catch { }
+                errorMessage = "Update kon niet worden geïnstalleerd: " + ex.Message;
+                return false;
+            }
+        }
+    }
+
     public sealed class NativeSettingsWindow : Window
     {
         private readonly DockSettings _settings;
@@ -2773,6 +3374,9 @@ ${seededPinsNativeCSharp}
         private readonly Action _onOpenAppPicker;
         private readonly Action _onRestoreTaskbarNow;
         private readonly Action _onExitApp;
+        private readonly Func<UpdateCheckResult> _getLatestUpdateResult;
+        private readonly Action<bool> _onCheckForUpdates;
+        private readonly Action _onOpenUpdateWindow;
 
         private string _activeTab = "style";
         private ScrollViewer _bodyScroller;
@@ -2791,7 +3395,10 @@ ${seededPinsNativeCSharp}
             Action<DockSettings, bool> onApplySettings,
             Action onOpenAppPicker,
             Action onRestoreTaskbarNow,
-            Action onExitApp)
+            Action onExitApp,
+            Func<UpdateCheckResult> getLatestUpdateResult,
+            Action<bool> onCheckForUpdates,
+            Action onOpenUpdateWindow)
         {
             _settings = settings;
             _monitorService = monitorService;
@@ -2799,6 +3406,9 @@ ${seededPinsNativeCSharp}
             _onOpenAppPicker = onOpenAppPicker;
             _onRestoreTaskbarNow = onRestoreTaskbarNow;
             _onExitApp = onExitApp;
+            _getLatestUpdateResult = getLatestUpdateResult;
+            _onCheckForUpdates = onCheckForUpdates;
+            _onOpenUpdateWindow = onOpenUpdateWindow;
 
             Title = "MacDock Instellingen";
             Width = 880;
@@ -3065,6 +3675,18 @@ ${seededPinsNativeCSharp}
                 dark,
                 fgPrimary,
                 fgMuted));
+            UpdateCheckResult navUpdateState = _getLatestUpdateResult != null ? _getLatestUpdateResult() : null;
+            bool hasNavUpdate = navUpdateState != null && navUpdateState.Success && navUpdateState.Info != null && navUpdateState.Info.IsNewer;
+            navStack.Children.Add(CreateSidebarNavItem(
+                "updates",
+                hasNavUpdate ? ("Updates (v" + navUpdateState.Info.Version + ")") : "Updates",
+                hasNavUpdate ? "Nieuwe versie & release info" : "Versie, controle & release info",
+                Color.FromRgb(56, 189, 248),
+                Color.FromRgb(14, 165, 233),
+                "U",
+                dark,
+                fgPrimary,
+                fgMuted));
             Grid.SetRow(navStack, 0);
             sidebarGrid.Children.Add(navStack);
 
@@ -3197,6 +3819,10 @@ ${seededPinsNativeCSharp}
             else if (_activeTab == "monitors")
             {
                 BuildMonitorsTab(body, dark, cardBg, hairline, fgPrimary, fgSecondary, fgMuted, accentBrush);
+            }
+            else if (_activeTab == "updates")
+            {
+                BuildUpdatesTab(body, dark, cardBg, hairline, fgPrimary, fgSecondary, fgMuted, accentBrush);
             }
             else
             {
@@ -4570,6 +5196,124 @@ ${seededPinsNativeCSharp}
                 fgMuted));
 
             body.Children.Add(CreateGroupCard(sysRows, cardBg, hairline, dark));
+        }
+
+        private void BuildUpdatesTab(
+            StackPanel body,
+            bool dark,
+            Brush cardBg,
+            Brush hairline,
+            Brush fgPrimary,
+            Brush fgSecondary,
+            Brush fgMuted,
+            Brush accentBrush)
+        {
+            UpdateCheckResult check = _getLatestUpdateResult != null ? _getLatestUpdateResult() : null;
+            bool hasNewer = check != null && check.Success && check.Info != null && check.Info.IsNewer;
+
+            body.Children.Add(CreateGroupHeading("Versie & software-update", fgSecondary));
+            StackPanel verRows = new StackPanel();
+
+            string statusTitle = hasNewer
+                ? ("Update beschikbaar: MacDock v" + check.Info.Version)
+                : ("MacDock v" + AppMetadata.Version + " (C# Windows 11)");
+            string statusSubtitle;
+            if (hasNewer)
+            {
+                string pub = string.IsNullOrWhiteSpace(check.Info.PublishedAt) ? "" : ("  •  Uitgebracht op " + check.Info.PublishedAt);
+                statusSubtitle = "Geïnstalleerd: v" + AppMetadata.Version + pub + ". Geverifieerd via GitHub Releases & SHA-256.";
+            }
+            else if (check != null && check.Success && check.Info != null)
+            {
+                statusSubtitle = "Je gebruikt de nieuwste versie (laatste controle: " + check.CheckedAtUtc.ToLocalTime().ToString("HH:mm") + ").";
+            }
+            else if (check != null && !check.Success && !string.IsNullOrWhiteSpace(check.ErrorMessage))
+            {
+                statusSubtitle = check.ErrorMessage;
+            }
+            else
+            {
+                statusSubtitle = "Klik op 'Controleren op updates' om de nieuwste release en release info van GitHub op te halen.";
+            }
+
+            StackPanel actionRow = new StackPanel();
+            actionRow.Orientation = Orientation.Horizontal;
+            actionRow.VerticalAlignment = VerticalAlignment.Center;
+
+            Border checkBtn = CreateGlassPillAction("Controleren", dark, fgPrimary, hairline, delegate
+            {
+                if (_onCheckForUpdates != null) _onCheckForUpdates(true);
+            });
+            checkBtn.Margin = new Thickness(0, 0, 8, 0);
+            actionRow.Children.Add(checkBtn);
+
+            Border openDialogBtn = CreateGlassPillAction(
+                hasNewer ? "Nu updaten..." : "Release info",
+                dark,
+                hasNewer ? Brushes.White : fgPrimary,
+                hasNewer ? accentBrush : hairline,
+                delegate
+                {
+                    if (_onOpenUpdateWindow != null) _onOpenUpdateWindow();
+                },
+                hasNewer ? accentBrush : null);
+            actionRow.Children.Add(openDialogBtn);
+
+            verRows.Children.Add(CreateSettingRow(
+                statusTitle,
+                statusSubtitle,
+                actionRow,
+                fgPrimary,
+                fgMuted));
+
+            verRows.Children.Add(CreateHairline(hairline));
+
+            verRows.Children.Add(CreateToggleRow(
+                "Automatisch controleren op updates bij opstarten",
+                "Toont automatisch een Tahoe Liquid Glass updatemelding met release info zodra een nieuwe MacDock-versie uitkomt.",
+                _settings.CheckForUpdatesOnStartup,
+                dark,
+                fgPrimary,
+                fgMuted,
+                accentBrush,
+                delegate(bool nextVal)
+                {
+                    _settings.CheckForUpdatesOnStartup = nextVal;
+                    _onApplySettings(_settings, false);
+                    RebuildUi();
+                }));
+
+            body.Children.Add(CreateGroupCard(verRows, cardBg, hairline, dark));
+
+            body.Children.Add(CreateGroupHeading("Release-informatie", fgSecondary));
+            StackPanel notesRows = new StackPanel();
+            Border notesPad = new Border();
+            notesPad.Padding = new Thickness(16, 14, 16, 14);
+            StackPanel notesInner = new StackPanel();
+
+            TextBlock notesHead = new TextBlock();
+            notesHead.Text = (check != null && check.Info != null && !string.IsNullOrWhiteSpace(check.Info.ReleaseTitle))
+                ? check.Info.ReleaseTitle
+                : ("MacDock v" + AppMetadata.Version + " — In-app Updater & Spotlight");
+            notesHead.FontSize = 13;
+            notesHead.FontWeight = FontWeights.SemiBold;
+            notesHead.Foreground = fgPrimary;
+            notesHead.Margin = new Thickness(0, 0, 0, 6);
+            notesInner.Children.Add(notesHead);
+
+            TextBlock notesBody = new TextBlock();
+            notesBody.Text = (check != null && check.Info != null && !string.IsNullOrWhiteSpace(check.Info.ReleaseNotes))
+                ? check.Info.ReleaseNotes
+                : "• In-app auto-updater met Tahoe Liquid Glass updatemelding en release info.\\r\\n• Beveiligde HTTPS-download vanaf GitHub Releases met verplichte SHA-256 controle.\\r\\n• Klik op 'Controleren' om de nieuwste release-notities op te halen.";
+            notesBody.FontSize = 12;
+            notesBody.Foreground = fgSecondary;
+            notesBody.TextWrapping = TextWrapping.Wrap;
+            notesBody.LineHeight = 19;
+            notesInner.Children.Add(notesBody);
+
+            notesPad.Child = notesInner;
+            notesRows.Children.Add(notesPad);
+            body.Children.Add(CreateGroupCard(notesRows, cardBg, hairline, dark));
         }
 
         private void ApplyLiquidGlassPreset()
@@ -6959,6 +7703,7 @@ ${seededPinsNativeCSharp}
         private readonly Action _onToggleHideTaskbar;
         private readonly Action _onRestoreTaskbarNow;
         private readonly Action _onOpenWindowsSearch;
+        private readonly Action _onCheckForUpdates;
 
         private readonly TextBox _searchBox;
         private readonly TextBlock _placeholderText;
@@ -6980,7 +7725,8 @@ ${seededPinsNativeCSharp}
             Action onOpenSettings,
             Action onToggleHideTaskbar,
             Action onRestoreTaskbarNow,
-            Action onOpenWindowsSearch)
+            Action onOpenWindowsSearch,
+            Action onCheckForUpdates)
         {
             _settings = settings;
             _monitor = monitor;
@@ -6992,6 +7738,7 @@ ${seededPinsNativeCSharp}
             _onToggleHideTaskbar = onToggleHideTaskbar;
             _onRestoreTaskbarNow = onRestoreTaskbarNow;
             _onOpenWindowsSearch = onOpenWindowsSearch;
+            _onCheckForUpdates = onCheckForUpdates;
 
             bool dark = _settings.DarkMode;
 
@@ -7584,6 +8331,11 @@ ${seededPinsNativeCSharp}
                 CloseGracefully();
                 if (_onOpenSettings != null) _onOpenSettings();
             });
+            maybeAdd("Controleren op updates", "Zoek naar nieuwe MacDock-versies & release info", "update updates versie release nieuw upgrade", delegate
+            {
+                CloseGracefully();
+                if (_onCheckForUpdates != null) _onCheckForUpdates();
+            });
             maybeAdd("Windows-taakbalk tonen / verbergen", "Schakel de Windows 11-taakbalk in of uit", "taakbalk taskbar toggle verbergen tonen", delegate
             {
                 CloseGracefully();
@@ -7723,6 +8475,8 @@ ${seededPinsNativeCSharp}
         private readonly Action _onRestoreTaskbarNow;
         private readonly Action _onExitApp;
         private readonly Action<Action> _onTriggerWindowsShellOverlay;
+        private readonly Action _onOpenUpdateWindow;
+        private readonly Action _onCheckForUpdates;
         private readonly CultureInfo _dutchCulture;
 
         private readonly Border _barSurface;
@@ -7730,6 +8484,7 @@ ${seededPinsNativeCSharp}
         private readonly DispatcherTimer _clockTimer;
 
         private DockSettings _settings;
+        private UpdateInfo _availableUpdate;
         private TextBlock _activeAppText;
         private TextBlock _clockText;
         private Border _batteryPill;
@@ -7752,9 +8507,13 @@ ${seededPinsNativeCSharp}
             Action onToggleHideTaskbar,
             Action onRestoreTaskbarNow,
             Action onExitApp,
-            Action<Action> onTriggerWindowsShellOverlay)
+            Action<Action> onTriggerWindowsShellOverlay,
+            Action onOpenUpdateWindow,
+            Action onCheckForUpdates,
+            UpdateInfo initialAvailableUpdate)
         {
             _settings = settings;
+            _availableUpdate = initialAvailableUpdate;
             _targetMonitorDeviceName = targetMonitorDeviceName;
             _monitorService = monitorService;
             _onOpenSettings = onOpenSettings;
@@ -7764,6 +8523,8 @@ ${seededPinsNativeCSharp}
             _onRestoreTaskbarNow = onRestoreTaskbarNow;
             _onExitApp = onExitApp;
             _onTriggerWindowsShellOverlay = onTriggerWindowsShellOverlay;
+            _onOpenUpdateWindow = onOpenUpdateWindow;
+            _onCheckForUpdates = onCheckForUpdates;
 
             try
             {
@@ -8043,6 +8804,13 @@ ${seededPinsNativeCSharp}
             PositionOnScreen();
         }
 
+        public void SetAvailableUpdate(UpdateInfo info)
+        {
+            _availableUpdate = (info != null && info.IsNewer) ? info : null;
+            RebuildBarVisual();
+            RefreshLiveIndicators();
+        }
+
         public void PositionOnScreen()
         {
             if (_isUpdatingAppBar) return;
@@ -8226,10 +8994,55 @@ ${seededPinsNativeCSharp}
             Grid.SetColumn(leftPanel, 0);
             layout.Children.Add(leftPanel);
 
-            // Right cluster: Battery (if present) + Wi-Fi/Sound (Win+A) + Notifications & Dutch Clock (Win+N)
+            // Right cluster: Update badge (when available) + Battery + Wi-Fi/Sound (Win+A) + Notifications & Dutch Clock (Win+N)
             StackPanel rightPanel = new StackPanel();
             rightPanel.Orientation = Orientation.Horizontal;
             rightPanel.VerticalAlignment = VerticalAlignment.Center;
+
+            if (_availableUpdate != null && _availableUpdate.IsNewer)
+            {
+                Border updateBadge = new Border();
+                updateBadge.CornerRadius = new CornerRadius(10);
+                updateBadge.Padding = new Thickness(9, 2.5, 9, 2.5);
+                updateBadge.Margin = new Thickness(0, 0, 8, 0);
+                updateBadge.VerticalAlignment = VerticalAlignment.Center;
+                updateBadge.Cursor = Cursors.Hand;
+                updateBadge.ToolTip = "MacDock v" + _availableUpdate.Version + " is beschikbaar — Klik voor release info & update";
+                updateBadge.Background = new LinearGradientBrush(
+                    Color.FromRgb(14, 165, 233),
+                    Color.FromRgb(37, 99, 235),
+                    0.0);
+                updateBadge.BorderThickness = new Thickness(1);
+                updateBadge.BorderBrush = new SolidColorBrush(Color.FromArgb(140, 224, 242, 254));
+
+                StackPanel upRow = new StackPanel();
+                upRow.Orientation = Orientation.Horizontal;
+                upRow.VerticalAlignment = VerticalAlignment.Center;
+
+                System.Windows.Shapes.Ellipse dot = new System.Windows.Shapes.Ellipse();
+                dot.Width = 6;
+                dot.Height = 6;
+                dot.Margin = new Thickness(0, 0, 5, 0);
+                dot.VerticalAlignment = VerticalAlignment.Center;
+                dot.Fill = new SolidColorBrush(Color.FromRgb(224, 242, 254));
+                upRow.Children.Add(dot);
+
+                TextBlock upText = new TextBlock();
+                upText.Text = "Update v" + _availableUpdate.Version;
+                upText.FontSize = 11;
+                upText.FontWeight = FontWeights.SemiBold;
+                upText.Foreground = Brushes.White;
+                upText.VerticalAlignment = VerticalAlignment.Center;
+                upRow.Children.Add(upText);
+
+                updateBadge.Child = upRow;
+                updateBadge.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    if (_onOpenUpdateWindow != null) _onOpenUpdateWindow();
+                };
+                rightPanel.Children.Add(updateBadge);
+            }
 
             // Battery indicator (auto-hidden on desktops without battery)
             StackPanel batContent = new StackPanel();
@@ -8399,6 +9212,23 @@ ${seededPinsNativeCSharp}
             settingsItem.Header = "MacDock Instellingen...";
             settingsItem.Click += delegate { _onOpenSettings(); };
             menu.Items.Add(settingsItem);
+
+            MenuItem updateItem = new MenuItem();
+            updateItem.Header = (_availableUpdate != null && _availableUpdate.IsNewer)
+                ? ("Update beschikbaar (v" + _availableUpdate.Version + ")...")
+                : "Controleren op updates...";
+            updateItem.Click += delegate
+            {
+                if (_availableUpdate != null && _availableUpdate.IsNewer && _onOpenUpdateWindow != null)
+                {
+                    _onOpenUpdateWindow();
+                }
+                else if (_onCheckForUpdates != null)
+                {
+                    _onCheckForUpdates();
+                }
+            };
+            menu.Items.Add(updateItem);
 
             MenuItem addItem = new MenuItem();
             addItem.Header = "Applicatie toevoegen...";
@@ -10348,8 +11178,517 @@ ${seededPinsNativeCSharp}
         private static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
     }
 
+    public sealed class MacDockUpdateWindow : Window
+    {
+        private readonly DockSettings _settings;
+        private readonly Action<bool> _onCheckAgain;
+        private readonly Action<string> _onDismissVersion;
+        private readonly Action<string> _onRelaunchAfterUpdate;
+
+        private UpdateCheckResult _checkResult;
+        private bool _isChecking = false;
+        private bool _isUpdating = false;
+        private int _progressPercent = 0;
+        private string _statusMessage = string.Empty;
+
+        public MacDockUpdateWindow(
+            DockSettings settings,
+            UpdateCheckResult initialResult,
+            bool isChecking,
+            Action<bool> onCheckAgain,
+            Action<string> onDismissVersion,
+            Action<string> onRelaunchAfterUpdate)
+        {
+            _settings = settings;
+            _checkResult = initialResult;
+            _isChecking = isChecking;
+            _onCheckAgain = onCheckAgain;
+            _onDismissVersion = onDismissVersion;
+            _onRelaunchAfterUpdate = onRelaunchAfterUpdate;
+
+            Title = "MacDock Updates";
+            Width = 560;
+            Height = 520;
+            WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            WindowStyle = WindowStyle.None;
+            AllowsTransparency = true;
+            Background = Brushes.Transparent;
+            ResizeMode = ResizeMode.NoResize;
+            Topmost = true;
+            FontFamily = new FontFamily("Segoe UI");
+
+            PreviewKeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.Key == Key.Escape && !_isUpdating)
+                {
+                    e.Handled = true;
+                    Close();
+                }
+            };
+
+            RebuildUi();
+        }
+
+        public void SetCheckingState()
+        {
+            _isChecking = true;
+            _statusMessage = "Controleren op nieuwe MacDock-versies via GitHub...";
+            RebuildUi();
+        }
+
+        public void SetCheckResult(UpdateCheckResult result)
+        {
+            _isChecking = false;
+            _checkResult = result;
+            if (result != null && !result.Success)
+            {
+                _statusMessage = result.ErrorMessage ?? "Controleren op updates mislukt.";
+            }
+            else if (result != null && result.Info != null && result.Info.IsNewer)
+            {
+                _statusMessage = "Klaar om MacDock v" + result.Info.Version + " veilig te installeren (met SHA-256 controle).";
+            }
+            else
+            {
+                _statusMessage = "Je gebruikt de nieuwste versie van MacDock (v" + AppMetadata.Version + ").";
+            }
+            RebuildUi();
+        }
+
+        private void StartUpdateInstall()
+        {
+            if (_isUpdating || _checkResult == null || !_checkResult.Success || _checkResult.Info == null)
+                return;
+
+            UpdateInfo targetInfo = _checkResult.Info;
+            _isUpdating = true;
+            _progressPercent = 4;
+            _statusMessage = "Update voorbereiden...";
+            RebuildUi();
+
+            Thread worker = new Thread(delegate()
+            {
+                string installedPath;
+                string err;
+                bool ok = UpdateService.DownloadVerifyAndApplyUpdate(
+                    targetInfo,
+                    delegate(int pct, string msg)
+                    {
+                        Dispatcher.BeginInvoke(new Action(delegate()
+                        {
+                            _progressPercent = pct;
+                            _statusMessage = msg;
+                            RebuildUi();
+                        }));
+                    },
+                    out installedPath,
+                    out err);
+
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    if (ok)
+                    {
+                        _progressPercent = 100;
+                        _statusMessage = "Update voltooid! MacDock start opnieuw op...";
+                        RebuildUi();
+                        if (_onRelaunchAfterUpdate != null)
+                        {
+                            _onRelaunchAfterUpdate(installedPath);
+                        }
+                    }
+                    else
+                    {
+                        _isUpdating = false;
+                        _progressPercent = 0;
+                        _statusMessage = string.IsNullOrWhiteSpace(err) ? "Update mislukt." : err;
+                        RebuildUi();
+                    }
+                }));
+            });
+            worker.IsBackground = true;
+            worker.Start();
+        }
+
+        private static Border CreateDialogButton(string label, bool dark, bool primary, bool enabled, Action onClick)
+        {
+            Border btn = new Border();
+            btn.CornerRadius = new CornerRadius(10);
+            btn.Padding = new Thickness(14, 8, 14, 8);
+            btn.BorderThickness = new Thickness(1);
+            btn.Cursor = enabled ? Cursors.Hand : Cursors.Arrow;
+            btn.Opacity = enabled ? 1.0 : 0.45;
+
+            if (primary)
+            {
+                btn.Background = new LinearGradientBrush(
+                    Color.FromRgb(14, 165, 233),
+                    Color.FromRgb(37, 99, 235),
+                    0.0);
+                btn.BorderBrush = new SolidColorBrush(Color.FromArgb(140, 186, 230, 253));
+            }
+            else
+            {
+                btn.Background = new SolidColorBrush(dark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(205, 255, 255, 255));
+                btn.BorderBrush = new SolidColorBrush(dark ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(32, 15, 23, 42));
+            }
+
+            TextBlock txt = new TextBlock();
+            txt.Text = label;
+            txt.FontSize = 12.2;
+            txt.FontWeight = primary ? FontWeights.SemiBold : FontWeights.Medium;
+            txt.Foreground = primary
+                ? Brushes.White
+                : new SolidColorBrush(dark ? Color.FromRgb(236, 242, 252) : Color.FromRgb(30, 41, 59));
+            txt.HorizontalAlignment = HorizontalAlignment.Center;
+            txt.VerticalAlignment = VerticalAlignment.Center;
+            btn.Child = txt;
+
+            if (enabled && onClick != null)
+            {
+                btn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    onClick();
+                };
+            }
+            return btn;
+        }
+
+        public void RebuildUi()
+        {
+            bool dark = _settings.DarkMode;
+            UpdateInfo info = (_checkResult != null && _checkResult.Success) ? _checkResult.Info : null;
+            bool hasNewer = info != null && info.IsNewer;
+            bool canAutoInstall = hasNewer &&
+                                  UpdateService.IsAllowedGitHubUrl(info.DownloadUrl) &&
+                                  UpdateService.IsAllowedGitHubUrl(info.ChecksumsUrl);
+
+            Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 249, 255) : Color.FromRgb(15, 23, 42));
+            Brush fgSecondary = new SolidColorBrush(dark ? Color.FromRgb(196, 210, 228) : Color.FromRgb(51, 65, 85));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(144, 162, 188) : Color.FromRgb(100, 116, 139));
+            Brush hairline = new SolidColorBrush(dark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(24, 15, 23, 42));
+            Brush cardBg = new SolidColorBrush(dark ? Color.FromArgb(18, 255, 255, 255) : Color.FromArgb(220, 255, 255, 255));
+
+            Grid outerHost = new Grid();
+            outerHost.Margin = new Thickness(16);
+
+            Border frame = new Border();
+            frame.CornerRadius = new CornerRadius(20);
+            frame.BorderThickness = new Thickness(1.2);
+            frame.ClipToBounds = true;
+
+            LinearGradientBrush bg = new LinearGradientBrush();
+            bg.StartPoint = new Point(0, 0);
+            bg.EndPoint = new Point(0.25, 1);
+            if (dark)
+            {
+                bg.GradientStops.Add(new GradientStop(Color.FromArgb(245, 14, 22, 39), 0.0));
+                bg.GradientStops.Add(new GradientStop(Color.FromArgb(248, 9, 15, 28), 1.0));
+            }
+            else
+            {
+                bg.GradientStops.Add(new GradientStop(Color.FromArgb(248, 248, 251, 255), 0.0));
+                bg.GradientStops.Add(new GradientStop(Color.FromArgb(248, 236, 243, 252), 1.0));
+            }
+            frame.Background = bg;
+
+            LinearGradientBrush rim = new LinearGradientBrush();
+            rim.StartPoint = new Point(0, 0);
+            rim.EndPoint = new Point(1, 1);
+            rim.GradientStops.Add(new GradientStop(dark ? Color.FromArgb(135, 255, 255, 255) : Color.FromArgb(220, 255, 255, 255), 0.0));
+            rim.GradientStops.Add(new GradientStop(Color.FromArgb(130, 56, 189, 248), 0.5));
+            rim.GradientStops.Add(new GradientStop(Color.FromArgb(95, 129, 140, 248), 1.0));
+            frame.BorderBrush = rim;
+
+            frame.Effect = new DropShadowEffect
+            {
+                Color = Color.FromRgb(4, 12, 32),
+                BlurRadius = 34,
+                ShadowDepth = 10,
+                Opacity = dark ? 0.58 : 0.24
+            };
+
+            Grid shell = new Grid();
+            shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            shell.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            shell.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            // Header (draggable)
+            Border header = new Border();
+            header.Padding = new Thickness(18, 14, 14, 14);
+            header.BorderBrush = hairline;
+            header.BorderThickness = new Thickness(0, 0, 0, 1);
+            header.Background = new SolidColorBrush(dark ? Color.FromArgb(14, 255, 255, 255) : Color.FromArgb(170, 255, 255, 255));
+            header.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (e.ChangedButton == MouseButton.Left && e.ButtonState == MouseButtonState.Pressed)
+                {
+                    try { DragMove(); } catch { }
+                }
+            };
+
+            Grid headerGrid = new Grid();
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel headLeft = new StackPanel();
+            TextBlock titleTxt = new TextBlock();
+            titleTxt.Text = _isChecking
+                ? "Controleren op updates..."
+                : (hasNewer ? ("Nieuwe MacDock-update beschikbaar!") : "MacDock Software-updates");
+            titleTxt.FontSize = 15.5;
+            titleTxt.FontWeight = FontWeights.SemiBold;
+            titleTxt.Foreground = fgPrimary;
+            headLeft.Children.Add(titleTxt);
+
+            StackPanel verRow = new StackPanel();
+            verRow.Orientation = Orientation.Horizontal;
+            verRow.Margin = new Thickness(0, 6, 0, 0);
+
+            Border curBadge = new Border();
+            curBadge.CornerRadius = new CornerRadius(6);
+            curBadge.Padding = new Thickness(8, 2.5, 8, 2.5);
+            curBadge.Background = new SolidColorBrush(dark ? Color.FromArgb(26, 255, 255, 255) : Color.FromArgb(24, 15, 23, 42));
+            TextBlock curTxt = new TextBlock();
+            curTxt.Text = "Huidig: v" + AppMetadata.Version;
+            curTxt.FontSize = 11;
+            curTxt.FontWeight = FontWeights.Medium;
+            curTxt.Foreground = fgSecondary;
+            curBadge.Child = curTxt;
+            verRow.Children.Add(curBadge);
+
+            if (info != null && !string.IsNullOrWhiteSpace(info.Version))
+            {
+                TextBlock arrow = new TextBlock();
+                arrow.Text = "  →  ";
+                arrow.FontSize = 11.5;
+                arrow.Foreground = fgMuted;
+                arrow.VerticalAlignment = VerticalAlignment.Center;
+                verRow.Children.Add(arrow);
+
+                Border newBadge = new Border();
+                newBadge.CornerRadius = new CornerRadius(6);
+                newBadge.Padding = new Thickness(8, 2.5, 8, 2.5);
+                newBadge.Background = new SolidColorBrush(hasNewer
+                    ? (dark ? Color.FromArgb(52, 56, 189, 248) : Color.FromArgb(34, 2, 132, 199))
+                    : (dark ? Color.FromArgb(44, 52, 211, 153) : Color.FromArgb(32, 16, 185, 129)));
+                TextBlock newTxt = new TextBlock();
+                newTxt.Text = (hasNewer ? "Nieuw: v" : "Actueel: v") + info.Version;
+                newTxt.FontSize = 11;
+                newTxt.FontWeight = FontWeights.SemiBold;
+                newTxt.Foreground = new SolidColorBrush(hasNewer
+                    ? (dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(3, 105, 161))
+                    : (dark ? Color.FromRgb(110, 231, 183) : Color.FromRgb(4, 120, 87)));
+                newBadge.Child = newTxt;
+                verRow.Children.Add(newBadge);
+
+                if (!string.IsNullOrWhiteSpace(info.PublishedAt))
+                {
+                    TextBlock dateTxt = new TextBlock();
+                    dateTxt.Text = "   •   " + info.PublishedAt;
+                    dateTxt.FontSize = 11;
+                    dateTxt.Foreground = fgMuted;
+                    dateTxt.VerticalAlignment = VerticalAlignment.Center;
+                    verRow.Children.Add(dateTxt);
+                }
+            }
+            headLeft.Children.Add(verRow);
+            Grid.SetColumn(headLeft, 0);
+            headerGrid.Children.Add(headLeft);
+
+            Border closeBtn = CreateDialogButton("✕", dark, false, !_isUpdating, delegate { Close(); });
+            closeBtn.Padding = new Thickness(9, 4, 9, 4);
+            closeBtn.VerticalAlignment = VerticalAlignment.Top;
+            Grid.SetColumn(closeBtn, 1);
+            headerGrid.Children.Add(closeBtn);
+
+            header.Child = headerGrid;
+            Grid.SetRow(header, 0);
+            shell.Children.Add(header);
+
+            // Body: Release info scrollable card + progress bar
+            Grid bodyGrid = new Grid();
+            bodyGrid.Margin = new Thickness(18, 14, 18, 12);
+            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            bodyGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+            TextBlock releaseHeader = new TextBlock();
+            releaseHeader.Text = info != null && !string.IsNullOrWhiteSpace(info.ReleaseTitle)
+                ? ("Release info — " + info.ReleaseTitle)
+                : "Release-informatie";
+            releaseHeader.FontSize = 12;
+            releaseHeader.FontWeight = FontWeights.SemiBold;
+            releaseHeader.Foreground = fgSecondary;
+            releaseHeader.Margin = new Thickness(2, 0, 0, 8);
+            Grid.SetRow(releaseHeader, 0);
+            bodyGrid.Children.Add(releaseHeader);
+
+            Border notesCard = new Border();
+            notesCard.CornerRadius = new CornerRadius(14);
+            notesCard.Background = cardBg;
+            notesCard.BorderBrush = hairline;
+            notesCard.BorderThickness = new Thickness(1);
+            notesCard.Padding = new Thickness(14, 12, 8, 12);
+
+            ScrollViewer scroller = new ScrollViewer();
+            scroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            scroller.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            Style sbStyle = NativeSettingsWindow.CreateTahoeScrollBarStyle(dark);
+            if (sbStyle != null) scroller.Resources[typeof(ScrollBar)] = sbStyle;
+
+            TextBlock notesText = new TextBlock();
+            if (_isChecking)
+            {
+                notesText.Text = "Release-informatie en versiegegevens worden opgehaald van GitHub...";
+            }
+            else if (info != null)
+            {
+                notesText.Text = info.ReleaseNotes;
+            }
+            else if (_checkResult != null && !_checkResult.Success && !string.IsNullOrWhiteSpace(_checkResult.ErrorMessage))
+            {
+                notesText.Text = _checkResult.ErrorMessage + "\\r\\n\\r\\nControleer je internetverbinding en probeer opnieuw.";
+            }
+            else
+            {
+                notesText.Text = "Klik op 'Opnieuw controleren' om de nieuwste release-notities op te halen.";
+            }
+            notesText.FontSize = 12.2;
+            notesText.Foreground = fgPrimary;
+            notesText.TextWrapping = TextWrapping.Wrap;
+            notesText.LineHeight = 19.5;
+            notesText.Margin = new Thickness(0, 0, 8, 0);
+            scroller.Content = notesText;
+            notesCard.Child = scroller;
+            Grid.SetRow(notesCard, 1);
+            bodyGrid.Children.Add(notesCard);
+
+            StackPanel progressBox = new StackPanel();
+            progressBox.Margin = new Thickness(2, 12, 2, 0);
+
+            TextBlock statusTxt = new TextBlock();
+            statusTxt.Text = string.IsNullOrWhiteSpace(_statusMessage)
+                ? (hasNewer ? "Beveiligde update via HTTPS + SHA-256 verificatie." : "MacDock is up-to-date.")
+                : _statusMessage;
+            statusTxt.FontSize = 11.5;
+            statusTxt.Foreground = fgMuted;
+            statusTxt.TextWrapping = TextWrapping.Wrap;
+            progressBox.Children.Add(statusTxt);
+
+            if (_isUpdating || _progressPercent > 0)
+            {
+                Border barTrack = new Border();
+                barTrack.Height = 6;
+                barTrack.CornerRadius = new CornerRadius(3);
+                barTrack.Margin = new Thickness(0, 8, 0, 0);
+                barTrack.Background = new SolidColorBrush(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(26, 15, 23, 42));
+                barTrack.ClipToBounds = true;
+
+                Border barFill = new Border();
+                barFill.Height = 6;
+                barFill.CornerRadius = new CornerRadius(3);
+                barFill.HorizontalAlignment = HorizontalAlignment.Left;
+                barFill.Width = Math.Max(8.0, 488.0 * (DockItemIdentity.Clamp(_progressPercent, 0, 100) / 100.0));
+                barFill.Background = new LinearGradientBrush(
+                    Color.FromRgb(56, 189, 248),
+                    Color.FromRgb(37, 99, 235),
+                    0.0);
+                barTrack.Child = barFill;
+                progressBox.Children.Add(barTrack);
+            }
+
+            Grid.SetRow(progressBox, 2);
+            bodyGrid.Children.Add(progressBox);
+
+            Grid.SetRow(bodyGrid, 1);
+            shell.Children.Add(bodyGrid);
+
+            // Footer buttons
+            Border footer = new Border();
+            footer.Padding = new Thickness(18, 12, 18, 14);
+            footer.BorderBrush = hairline;
+            footer.BorderThickness = new Thickness(0, 1, 0, 0);
+
+            Grid footGrid = new Grid();
+            footGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            StackPanel leftBtns = new StackPanel();
+            leftBtns.Orientation = Orientation.Horizontal;
+
+            string ghUrl = (info != null && UpdateService.IsAllowedGitHubUrl(info.HtmlUrl))
+                ? info.HtmlUrl
+                : AppMetadata.ReleasesPageUrl;
+            Border ghBtn = CreateDialogButton("Release op GitHub", dark, false, !_isUpdating, delegate
+            {
+                if (UpdateService.IsAllowedGitHubUrl(ghUrl))
+                {
+                    try { Process.Start(new ProcessStartInfo(ghUrl) { UseShellExecute = true }); } catch { }
+                }
+            });
+            ghBtn.Margin = new Thickness(0, 0, 8, 0);
+            leftBtns.Children.Add(ghBtn);
+
+            if (hasNewer && info != null)
+            {
+                string skipVer = info.Version;
+                Border skipBtn = CreateDialogButton("Overslaan", dark, false, !_isUpdating, delegate
+                {
+                    if (_onDismissVersion != null) _onDismissVersion(skipVer);
+                    Close();
+                });
+                leftBtns.Children.Add(skipBtn);
+            }
+
+            Grid.SetColumn(leftBtns, 0);
+            footGrid.Children.Add(leftBtns);
+
+            StackPanel rightBtns = new StackPanel();
+            rightBtns.Orientation = Orientation.Horizontal;
+
+            if (!hasNewer)
+            {
+                Border recheckBtn = CreateDialogButton("Opnieuw controleren", dark, true, !_isChecking && !_isUpdating, delegate
+                {
+                    if (_onCheckAgain != null) _onCheckAgain(true);
+                });
+                recheckBtn.Margin = new Thickness(0, 0, 8, 0);
+                rightBtns.Children.Add(recheckBtn);
+            }
+
+            Border laterBtn = CreateDialogButton(hasNewer ? "Later" : "Sluiten", dark, false, !_isUpdating, delegate { Close(); });
+            if (hasNewer) laterBtn.Margin = new Thickness(0, 0, 8, 0);
+            rightBtns.Children.Add(laterBtn);
+
+            if (hasNewer)
+            {
+                Border installBtn = CreateDialogButton(
+                    _isUpdating ? "Installeren..." : ("Nu updaten naar v" + info.Version),
+                    dark,
+                    true,
+                    canAutoInstall && !_isUpdating && !_isChecking,
+                    StartUpdateInstall);
+                rightBtns.Children.Add(installBtn);
+            }
+
+            Grid.SetColumn(rightBtns, 1);
+            footGrid.Children.Add(rightBtns);
+
+            footer.Child = footGrid;
+            Grid.SetRow(footer, 2);
+            shell.Children.Add(footer);
+
+            frame.Child = shell;
+            outerHost.Children.Add(frame);
+            Content = outerHost;
+        }
+    }
+
     public sealed class MacDockApp : Application
     {
+        public static string PendingRelaunchExePath { get; private set; }
+
         private WinForms.NotifyIcon _trayIcon;
         private readonly DockSettingsStore _store = new DockSettingsStore();
         private readonly DockOrderService _orderService = new DockOrderService();
@@ -10363,11 +11702,15 @@ ${seededPinsNativeCSharp}
         private List<AppCandidate> _cachedInstalledApps;
         private MacDockStartMenuWindow _startMenuWindow;
         private MacDockSpotlightWindow _spotlightWindow;
+        private MacDockUpdateWindow _updateWindow;
         private AppPickerWindow _appPickerWindow;
         private NativeSettingsWindow _settingsWindow;
+        private UpdateCheckResult _latestUpdateCheck;
+        private bool _updateCheckInProgress = false;
         private TaskbarHotkeyListener _hotkeyListener;
         private DispatcherTimer _taskbarWatchdogTimer;
         private DispatcherTimer _shellOverlayPollTimer;
+        private DispatcherTimer _startupUpdateTimer;
         private bool _shellOverlayActive = false;
         private DateTime _preemptiveDuckUntilUtc = DateTime.MinValue;
 
@@ -10381,6 +11724,7 @@ ${seededPinsNativeCSharp}
         {
             base.OnStartup(e);
 
+            UpdateService.CleanupOldExecutableSafe();
             _settings = _store.LoadOrCreateDefault();
             _settings.StartWithWindows = StartupRegistryService.IsEnabled();
 
@@ -10414,6 +11758,121 @@ ${seededPinsNativeCSharp}
 
             SetupTrayIcon();
             SyncDockWindows();
+
+            if (_settings.CheckForUpdatesOnStartup)
+            {
+                _startupUpdateTimer = new DispatcherTimer();
+                _startupUpdateTimer.Interval = TimeSpan.FromSeconds(4.0);
+                _startupUpdateTimer.Tick += delegate
+                {
+                    _startupUpdateTimer.Stop();
+                    CheckForUpdatesAsync(false);
+                };
+                _startupUpdateTimer.Start();
+            }
+        }
+
+        private UpdateInfo GetAvailableUpdateInfo()
+        {
+            if (_latestUpdateCheck != null && _latestUpdateCheck.Success && _latestUpdateCheck.Info != null && _latestUpdateCheck.Info.IsNewer)
+            {
+                return _latestUpdateCheck.Info;
+            }
+            return null;
+        }
+
+        public void OpenUpdateWindow()
+        {
+            if (_updateWindow != null)
+            {
+                if (_updateWindow.WindowState == WindowState.Minimized)
+                    _updateWindow.WindowState = WindowState.Normal;
+                _updateWindow.SetCheckResult(_latestUpdateCheck);
+                _updateWindow.Activate();
+                return;
+            }
+
+            _updateWindow = new MacDockUpdateWindow(
+                _settings,
+                _latestUpdateCheck,
+                _updateCheckInProgress,
+                CheckForUpdatesAsync,
+                DismissUpdateVersion,
+                PerformUpdateRelaunch);
+            _updateWindow.Closed += delegate { _updateWindow = null; };
+            _updateWindow.Show();
+            _updateWindow.Activate();
+
+            if (_latestUpdateCheck == null && !_updateCheckInProgress)
+            {
+                CheckForUpdatesAsync(true);
+            }
+        }
+
+        private void DismissUpdateVersion(string version)
+        {
+            if (string.IsNullOrWhiteSpace(version)) return;
+            _settings.DismissedUpdateVersion = version.Trim();
+            _store.Save(_settings);
+        }
+
+        private void PerformUpdateRelaunch(string installedExePath)
+        {
+            PendingRelaunchExePath = installedExePath;
+            Shutdown();
+        }
+
+        public void CheckForUpdatesAsync(bool showWindowEvenIfCurrent)
+        {
+            if (showWindowEvenIfCurrent)
+            {
+                OpenUpdateWindow();
+                if (_updateWindow != null)
+                {
+                    _updateWindow.SetCheckingState();
+                }
+            }
+
+            if (_updateCheckInProgress) return;
+            _updateCheckInProgress = true;
+
+            Thread worker = new Thread(delegate()
+            {
+                UpdateCheckResult result = UpdateService.CheckForUpdates();
+                Dispatcher.BeginInvoke(new Action(delegate()
+                {
+                    _updateCheckInProgress = false;
+                    _latestUpdateCheck = result;
+
+                    UpdateInfo available = GetAvailableUpdateInfo();
+                    foreach (TopMenuBarWindow bar in _topBarWindows)
+                    {
+                        bar.SetAvailableUpdate(available);
+                    }
+                    RebuildTrayMenu();
+                    if (_settingsWindow != null)
+                    {
+                        _settingsWindow.RebuildUi();
+                    }
+                    if (_updateWindow != null)
+                    {
+                        _updateWindow.SetCheckResult(result);
+                    }
+                    else if (available != null)
+                    {
+                        bool dismissed = string.Equals(
+                            _settings.DismissedUpdateVersion ?? string.Empty,
+                            available.Version ?? string.Empty,
+                            StringComparison.OrdinalIgnoreCase);
+                        if (showWindowEvenIfCurrent || !dismissed)
+                        {
+                            OpenUpdateWindow();
+                        }
+                    }
+                }));
+            });
+            worker.IsBackground = true;
+            worker.Start();
         }
 
         private void PollWindowsShellOverlayState()
@@ -10548,7 +12007,8 @@ ${seededPinsNativeCSharp}
                 OpenSettingsWindow,
                 ToggleHideTaskbarFromMenu,
                 RestoreTaskbarEmergency,
-                delegate { TriggerWindowsShellOverlay(ShellInputHelper.OpenWindowsSearch); });
+                delegate { TriggerWindowsShellOverlay(ShellInputHelper.OpenWindowsSearch); },
+                delegate { CheckForUpdatesAsync(true); });
             _spotlightWindow.Closed += delegate { _spotlightWindow = null; };
             _spotlightWindow.Show();
         }
@@ -10723,7 +12183,10 @@ ${seededPinsNativeCSharp}
                 ApplySettingsUpdate,
                 OpenAppPicker,
                 RestoreTaskbarEmergency,
-                delegate { Shutdown(); });
+                delegate { Shutdown(); },
+                delegate { return _latestUpdateCheck; },
+                CheckForUpdatesAsync,
+                OpenUpdateWindow);
             _settingsWindow.Closed += delegate(object s, EventArgs args) { _settingsWindow = null; };
             _settingsWindow.Show();
             _settingsWindow.Activate();
@@ -10853,6 +12316,7 @@ ${seededPinsNativeCSharp}
 
             if (!_settings.ShowTopMenuBar) return;
 
+            UpdateInfo availableUpdate = GetAvailableUpdateInfo();
             List<MonitorDescriptor> targets = ResolveTargetMonitors();
             foreach (MonitorDescriptor monitor in targets)
             {
@@ -10866,7 +12330,10 @@ ${seededPinsNativeCSharp}
                     ToggleHideTaskbarFromMenu,
                     RestoreTaskbarEmergency,
                     delegate { Shutdown(); },
-                    TriggerWindowsShellOverlay);
+                    TriggerWindowsShellOverlay,
+                    OpenUpdateWindow,
+                    delegate { CheckForUpdatesAsync(true); },
+                    availableUpdate);
                 _topBarWindows.Add(bar);
                 bar.Show();
             }
@@ -10950,6 +12417,15 @@ ${seededPinsNativeCSharp}
             menu.Items.Add("MacDock Instellingen...", null, delegate(object s, EventArgs args)
             {
                 OpenSettingsWindow();
+            });
+            UpdateInfo trayUpdate = GetAvailableUpdateInfo();
+            string trayUpdateLabel = trayUpdate != null
+                ? ("Update beschikbaar (v" + trayUpdate.Version + ")...")
+                : "Controleren op updates...";
+            menu.Items.Add(trayUpdateLabel, null, delegate(object s, EventArgs args)
+            {
+                if (trayUpdate != null) OpenUpdateWindow();
+                else CheckForUpdatesAsync(true);
             });
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
@@ -11035,6 +12511,10 @@ ${seededPinsNativeCSharp}
             {
                 _shellOverlayPollTimer.Stop();
             }
+            if (_startupUpdateTimer != null)
+            {
+                _startupUpdateTimer.Stop();
+            }
             if (_hotkeyListener != null)
             {
                 _hotkeyListener.Dispose();
@@ -11051,6 +12531,7 @@ ${seededPinsNativeCSharp}
 
             if (_startMenuWindow != null) _startMenuWindow.CloseGracefully();
             if (_spotlightWindow != null) _spotlightWindow.CloseGracefully();
+            if (_updateWindow != null) _updateWindow.Close();
             if (_appPickerWindow != null) _appPickerWindow.Close();
             if (_settingsWindow != null) _settingsWindow.Close();
 
@@ -11084,17 +12565,44 @@ ${seededPinsNativeCSharp}
         private static readonly IntPtr HWND_BROADCAST = new IntPtr(0xFFFF);
 
         [STAThread]
-        public static void Main()
+        public static void Main(string[] args)
         {
+            bool afterUpdate = false;
+            if (args != null)
+            {
+                for (int i = 0; i < args.Length; i++)
+                {
+                    if (string.Equals(args[i], "--after-update", StringComparison.OrdinalIgnoreCase))
+                    {
+                        afterUpdate = true;
+                        break;
+                    }
+                }
+            }
+
             bool createdNew = false;
             Mutex singleInstanceMutex = null;
-            try
+            int maxAttempts = afterUpdate ? 28 : 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
             {
-                singleInstanceMutex = new Mutex(true, AppMetadata.SingleInstanceMutexName, out createdNew);
-            }
-            catch
-            {
-                createdNew = false;
+                try
+                {
+                    singleInstanceMutex = new Mutex(true, AppMetadata.SingleInstanceMutexName, out createdNew);
+                }
+                catch
+                {
+                    createdNew = false;
+                }
+                if (createdNew) break;
+                if (singleInstanceMutex != null)
+                {
+                    singleInstanceMutex.Dispose();
+                    singleInstanceMutex = null;
+                }
+                if (attempt + 1 < maxAttempts)
+                {
+                    Thread.Sleep(150);
+                }
             }
 
             if (!createdNew)
@@ -11109,17 +12617,15 @@ ${seededPinsNativeCSharp}
                     }
                 }
                 catch { }
-                if (singleInstanceMutex != null)
-                {
-                    singleInstanceMutex.Dispose();
-                }
                 return;
             }
 
+            string relaunchExe = null;
             try
             {
                 MacDockApp app = new MacDockApp();
                 app.Run();
+                relaunchExe = MacDockApp.PendingRelaunchExePath;
             }
             finally
             {
@@ -11130,6 +12636,18 @@ ${seededPinsNativeCSharp}
                     try { singleInstanceMutex.ReleaseMutex(); } catch { }
                     singleInstanceMutex.Dispose();
                 }
+            }
+
+            if (!string.IsNullOrWhiteSpace(relaunchExe) && File.Exists(relaunchExe))
+            {
+                try
+                {
+                    ProcessStartInfo psi = new ProcessStartInfo(relaunchExe, "--after-update");
+                    psi.UseShellExecute = false;
+                    psi.WorkingDirectory = Path.GetDirectoryName(relaunchExe);
+                    Process.Start(psi);
+                }
+                catch { }
             }
         }
 
@@ -12001,7 +13519,7 @@ public sealed class MonitorService
       summary: 'PerMonitorV2 DPI-manifest voor haarscherpe weergave op gemengde monitoren',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="1.0.0.0" name="MacDock.app" />
+  <assemblyIdentity version="0.4.0.0" name="MacDock.app" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -12784,6 +14302,7 @@ jobs:
             /out:"dist\\MacDock.exe" \`
             /r:"$fw\\System.dll" \`
             /r:"$fw\\System.Core.dll" \`
+            /r:"$fw\\System.Xml.dll" \`
             /r:"$fw\\System.Drawing.dll" \`
             /r:"$fw\\System.Windows.Forms.dll" \`
             /r:"$fw\\System.Xaml.dll" \`

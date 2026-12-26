@@ -1317,7 +1317,7 @@ fn collect_shortcuts_recursive(
 
 pub fn browse_executable_file(owner: HWND) -> Option<String> {
     let mut file_buf = vec![0u16; 1024];
-    let filter: Vec<u16> = "Applicaties (*.exe;*.lnk)\0*.exe;*.lnk\0Alle bestanden (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = "Applicaties (*.exe;*.lnk)\\0*.exe;*.lnk\\0Alle bestanden (*.*)\\0*.*\\0\\0"
         .encode_utf16()
         .collect();
     let title = to_wide("Kies een applicatie (.exe of .lnk) voor MacDock");

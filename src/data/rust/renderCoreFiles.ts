@@ -1163,10 +1163,10 @@ use crate::render::glass::{
 };
 use crate::settings::{resolve_indicator_rgb, resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    current_settings, exit_macdock_cleanly, hide_dock_tooltip, is_context_menu_open,
-    open_app_picker_window, open_context_menu, open_settings_window, pin_app_path,
-    show_dock_tooltip, toggle_spotlight_window, toggle_start_menu_window, update_settings,
-    WM_APP_SETTINGS_CHANGED,
+    check_for_updates_async, current_settings, drain_update_events, exit_macdock_cleanly,
+    hide_dock_tooltip, is_context_menu_open, open_app_picker_window, open_context_menu,
+    open_settings_window, pin_app_path, show_dock_tooltip, toggle_spotlight_window,
+    toggle_start_menu_window, update_settings, WM_APP_SETTINGS_CHANGED, WM_APP_UPDATE_EVENT,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
@@ -1194,8 +1194,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW,
-    GetWindowRect, LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
+    GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW, RegisterWindowMessageW, SetCursor,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA,
     HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_DESTROY,
     WM_DROPFILES, WM_HOTKEY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_PAINT,
     WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
@@ -1207,6 +1207,10 @@ const HOTKEY_QUIT_MACDOCK: i32 = 1002;
 const HOTKEY_SPOTLIGHT: i32 = 1003;
 const TIMER_TICK: usize = 1;
 const TIMER_REFRESH_STATE: usize = 2;
+const TIMER_STARTUP_UPDATE: usize = 3;
+
+static STARTUP_UPDATE_SCHEDULED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 // Transparante schaduw- en magnificatiemarges rondom de glazen Dock-pil (geen hoekclipping!)
 const SHADOW_PAD_X: f32 = 24.0;
@@ -1374,9 +1378,15 @@ impl D2dDockWindow {
                 VK_SPACE.0 as u32,
             );
 
+            let check_updates_on_startup = (*raw_ptr).settings.check_for_updates_on_startup;
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(hwnd, TIMER_TICK, 16, None);
             let _ = SetTimer(hwnd, TIMER_REFRESH_STATE, 1500, None);
+            if check_updates_on_startup
+                && !STARTUP_UPDATE_SCHEDULED.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let _ = SetTimer(hwnd, TIMER_STARTUP_UPDATE, 4000, None);
+            }
 
             Ok(Self { hwnd })
         }
@@ -2571,6 +2581,10 @@ unsafe extern "system" fn dock_wnd_proc(
             }
             LRESULT(0)
         }
+        WM_APP_UPDATE_EVENT => {
+            drain_update_events();
+            LRESULT(0)
+        }
         WM_TIMER => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
@@ -2581,6 +2595,11 @@ unsafe extern "system" fn dock_wnd_proc(
                     st.recycle_bin = query_recycle_bin();
                     st.rebuild_slots_and_layout(false);
                     st.render();
+                } else if wparam.0 == TIMER_STARTUP_UPDATE {
+                    let _ = KillTimer(hwnd, TIMER_STARTUP_UPDATE);
+                    if st.settings.check_for_updates_on_startup {
+                        check_for_updates_async(false);
+                    }
                 }
             }
             LRESULT(0)
@@ -2760,8 +2779,9 @@ unsafe extern "system" fn dock_wnd_proc(
 };
 use crate::settings::{resolve_tint_rgb, DockSettings};
 use crate::state::{
-    current_settings, exit_macdock_cleanly, open_app_picker_window, open_settings_window,
-    toggle_spotlight_window, update_settings, WM_APP_SETTINGS_CHANGED,
+    available_update_info, check_for_updates_async, current_settings, exit_macdock_cleanly,
+    open_app_picker_window, open_settings_window, open_update_window, toggle_spotlight_window,
+    update_settings, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::appbar::{is_fullscreen_window_on_monitor, TopBarAppBar};
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
@@ -2777,7 +2797,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ELLIPSE, D2D1_ROUNDED_RECT};
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+    DWRITE_TEXT_ALIGNMENT_TRAILING,
 };
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2802,6 +2823,7 @@ const TB_CMD_TOGGLE_TASKBAR: usize = 3;
 const TB_CMD_RESTORE_TASKBAR: usize = 4;
 const TB_CMD_EXIT: usize = 5;
 const TB_CMD_SPOTLIGHT: usize = 6;
+const TB_CMD_CHECK_UPDATES: usize = 7;
 
 struct TopBarState {
     hwnd: HWND,
@@ -2811,6 +2833,7 @@ struct TopBarState {
     brand_fmt: IDWriteTextFormat,
     app_fmt: IDWriteTextFormat,
     status_fmt: IDWriteTextFormat,
+    update_fmt: IDWriteTextFormat,
     appbar: Option<TopBarAppBar>,
     hidden_for_fullscreen: bool,
     active_app: String,
@@ -2819,6 +2842,8 @@ struct TopBarState {
     hover_zone: u8,
     tracking_mouse: bool,
     brand_rect: D2D_RECT_F,
+    update_rect: D2D_RECT_F,
+    has_update_badge: bool,
     quick_rect: D2D_RECT_F,
     clock_rect: D2D_RECT_F,
 }
@@ -2881,6 +2906,8 @@ impl D2dTopBarWindow {
                 make_text_format(&surface.dwrite, 12.5, 1, DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let status_fmt =
                 make_text_format(&surface.dwrite, 12.0, 1, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
+            let update_fmt =
+                make_text_format(&surface.dwrite, 10.8, 2, DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
             let mut state = Box::new(TopBarState {
                 hwnd,
@@ -2890,6 +2917,7 @@ impl D2dTopBarWindow {
                 brand_fmt,
                 app_fmt,
                 status_fmt,
+                update_fmt,
                 appbar,
                 hidden_for_fullscreen: false,
                 active_app: get_foreground_app_label().unwrap_or_else(|| "Bureaublad".to_string()),
@@ -2898,6 +2926,8 @@ impl D2dTopBarWindow {
                 hover_zone: 0,
                 tracking_mouse: false,
                 brand_rect: rect_f(0.0, 0.0, 0.0, 0.0),
+                update_rect: rect_f(0.0, 0.0, 0.0, 0.0),
+                has_update_badge: false,
                 quick_rect: rect_f(0.0, 0.0, 0.0, 0.0),
                 clock_rect: rect_f(0.0, 0.0, 0.0, 0.0),
             });
@@ -2992,6 +3022,13 @@ impl TopBarState {
             TB_CMD_ADD_APP,
             w!("App toevoegen aan Dock..."),
         );
+        let upd_label_str = if let Some(info) = available_update_info() {
+            format!("Update beschikbaar (v{})...", info.version)
+        } else {
+            "Controleren op updates...".to_string()
+        };
+        let upd_w = to_wide(&upd_label_str);
+        let _ = AppendMenuW(menu, MF_STRING, TB_CMD_CHECK_UPDATES, PCWSTR(upd_w.as_ptr()));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let tb_label = if self.settings.hide_windows_taskbar {
             w!("Windows-taakbalk weer tonen")
@@ -3031,6 +3068,13 @@ impl TopBarState {
             TB_CMD_SPOTLIGHT => toggle_spotlight_window(Some(&self.monitor)),
             TB_CMD_SETTINGS => open_settings_window(),
             TB_CMD_ADD_APP => open_app_picker_window(),
+            TB_CMD_CHECK_UPDATES => {
+                if available_update_info().is_some() {
+                    open_update_window();
+                } else {
+                    check_for_updates_async(true);
+                }
+            }
             TB_CMD_TOGGLE_TASKBAR => update_settings(|s| {
                 s.hide_windows_taskbar = !s.hide_windows_taskbar;
             }),
@@ -3060,6 +3104,20 @@ impl TopBarState {
             self.clock_rect.left - 4.0,
             h - 3.0,
         );
+        let avail_update = available_update_info();
+        if avail_update.is_some() && self.quick_rect.left > 280.0 {
+            let pill_w = 104.0;
+            self.update_rect = rect_f(
+                self.quick_rect.left - pill_w - 8.0,
+                4.0,
+                self.quick_rect.left - 8.0,
+                h - 4.0,
+            );
+            self.has_update_badge = true;
+        } else {
+            self.update_rect = rect_f(0.0, 0.0, 0.0, 0.0);
+            self.has_update_badge = false;
+        }
 
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
@@ -3082,7 +3140,7 @@ impl TopBarState {
             rgba(0.06, 0.09, 0.16, 0.10)
         };
 
-        if self.hover_zone != 0 {
+        if self.hover_zone != 0 && self.hover_zone != 4 {
             let hr = match self.hover_zone {
                 1 => self.brand_rect,
                 2 => self.quick_rect,
@@ -3116,13 +3174,55 @@ impl TopBarState {
             rect_f(30.0, 0.0, 102.0, h),
             fg,
         );
+        let app_right = if self.has_update_badge {
+            (self.update_rect.left - 12.0).max(160.0)
+        } else {
+            (self.quick_rect.left - 12.0).max(160.0)
+        };
         draw_text_line(
             ctx,
             &self.app_fmt,
             &self.active_app,
-            rect_f(114.0, 0.0, (self.quick_rect.left - 12.0).max(160.0), h),
+            rect_f(114.0, 0.0, app_right, h),
             muted,
         );
+
+        // Klikbare "Update vX.Y.Z" badge zodra een nieuwe versie op GitHub klaarstaat
+        if let Some(info) = avail_update {
+            if self.has_update_badge {
+                let top_c = if self.hover_zone == 4 {
+                    rgba(0.22, 0.74, 0.98, 0.98)
+                } else {
+                    rgba(0.06, 0.65, 0.91, 0.94)
+                };
+                let bot_c = if self.hover_zone == 4 {
+                    rgba(0.24, 0.51, 0.96, 0.98)
+                } else {
+                    rgba(0.15, 0.39, 0.92, 0.94)
+                };
+                draw_gradient_tile(ctx, self.update_rect, 9.0, top_c, bot_c);
+                if let Ok(rb) = ctx.CreateSolidColorBrush(&rgba(0.74, 0.92, 1.0, 0.62), None) {
+                    ctx.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: self.update_rect,
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        &rb,
+                        1.0,
+                        None,
+                    );
+                }
+                let badge_txt = format!("Update v{}", info.version);
+                draw_text_line(
+                    ctx,
+                    &self.update_fmt,
+                    &badge_txt,
+                    self.update_rect,
+                    rgba(1.0, 1.0, 1.0, 0.98),
+                );
+            }
+        }
 
         let cy = h * 0.5;
         if let Ok(icon_b) = ctx.CreateSolidColorBrush(&fg, None) {
@@ -3319,6 +3419,8 @@ unsafe extern "system" fn topbar_wnd_proc(
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
                 let zone = if rect_contains(st.brand_rect, x, y) {
                     1
+                } else if st.has_update_badge && rect_contains(st.update_rect, x, y) {
+                    4
                 } else if rect_contains(st.quick_rect, x, y) {
                     2
                 } else if rect_contains(st.clock_rect, x, y) {
@@ -3352,6 +3454,8 @@ unsafe extern "system" fn topbar_wnd_proc(
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
                 if rect_contains(st.brand_rect, x, y) {
                     st.show_brand_menu();
+                } else if st.has_update_badge && rect_contains(st.update_rect, x, y) {
+                    open_update_window();
                 } else if rect_contains(st.quick_rect, x, y) {
                     open_quick_settings();
                 } else if rect_contains(st.clock_rect, x, y) {
