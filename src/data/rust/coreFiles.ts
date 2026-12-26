@@ -76,7 +76,7 @@ De instellingen zijn 1-op-1 compatibel met de C#-versie via \`%LocalAppData%\\Ma
       summary: 'Cargo manifest met windows-rs (Win32/Direct2D/DirectWrite/DirectComposition/DWM/WIC), serde en release-optimalisatie',
       content: `[package]
 name = "macdock"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "MacDock voor Windows 11 — Puur Rust (Raw Win32 + Direct2D + DirectComposition + Liquid Glass + Spotlight + Updater)"
 
@@ -161,7 +161,7 @@ panic = "unwind"
       summary: 'Windows 11 PerMonitorV2 DPI-awareness manifest voor scherpe 100%-200% schaling',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.4.0.0" name="MacDock.Rust.Windows11"/>
+  <assemblyIdentity version="0.5.0.0" name="MacDock.Rust.Windows11"/>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
@@ -843,6 +843,7 @@ mod tests {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StartMenuCategory {
+    All,
     Favorites,
     Installed,
     System,
@@ -949,6 +950,49 @@ pub fn is_system_app_path(target_path: &str, source_label: &str) -> bool {
         || lower.ends_with(".cpl")
 }
 
+/// Beschermt kritieke Windows-shell en systeemprocessen (en MacDock zelf) tegen geforceerd afsluiten.
+pub fn is_protected_system_process(exe_or_stem: &str) -> bool {
+    let trimmed = exe_or_stem.trim().trim_matches('\\x22');
+    if trimmed.is_empty() {
+        return true;
+    }
+    let file_part = trimmed
+        .rsplit(|c| c == '\\\\' || c == '/')
+        .next()
+        .unwrap_or(trimmed);
+    let stem = file_part
+        .strip_suffix(".exe")
+        .or_else(|| file_part.strip_suffix(".EXE"))
+        .unwrap_or(file_part)
+        .to_ascii_lowercase();
+
+    matches!(
+        stem.as_str(),
+        "" | "explorer"
+            | "dwm"
+            | "csrss"
+            | "winlogon"
+            | "wininit"
+            | "lsass"
+            | "smss"
+            | "services"
+            | "svchost"
+            | "sihost"
+            | "taskmgr"
+            | "taskhostw"
+            | "shellexperiencehost"
+            | "startmenuexperiencehost"
+            | "searchhost"
+            | "fontdrvhost"
+            | "ctfmon"
+            | "system"
+            | "idle"
+            | "registry"
+            | "macdock"
+            | "macdock-rust"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1026,6 +1070,18 @@ mod tests {
         assert!(score_spotlight_match("code", "Code") > score_spotlight_match("code", "VS Code"));
         assert!(score_spotlight_match("edge", "Edge Browser") > score_spotlight_match("edge", "Knowledge"));
         assert_eq!(score_spotlight_match("xyz", "Notepad"), 0);
+    }
+
+    #[test]
+    fn protected_process_guard_blocks_windows_shell_and_allows_user_apps() {
+        assert!(is_protected_system_process("C:\\\\Windows\\\\explorer.exe"));
+        assert!(is_protected_system_process("dwm.exe"));
+        assert!(is_protected_system_process("csrss"));
+        assert!(is_protected_system_process("C:\\\\Program Files\\\\MacDock\\\\MacDock-Rust.exe"));
+        assert!(is_protected_system_process(""));
+        assert!(!is_protected_system_process("C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe"));
+        assert!(!is_protected_system_process("notepad.exe"));
+        assert!(!is_protected_system_process("Code"));
     }
 }
 
@@ -2175,6 +2231,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, PostQuitMessage, WM_
 
 pub const WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 10;
 pub const WM_APP_UPDATE_EVENT: u32 = WM_APP + 11;
+pub const WM_APP_REFRESH_RUNNING: u32 = WM_APP + 12;
 
 static UPDATE_EVENT_QUEUE: Mutex<Vec<UpdateUiEvent>> = Mutex::new(Vec::new());
 
@@ -2698,6 +2755,22 @@ pub fn hide_dock_tooltip() {
             }
         }
     });
+}
+
+pub fn notify_docks_refresh_running() {
+    let hwnds: Vec<HWND> = CONTROLLER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|ctrl| ctrl.docks.iter().map(|d| d.hwnd()).collect())
+            .unwrap_or_default()
+    });
+    unsafe {
+        for h in hwnds {
+            if !h.0.is_null() {
+                let _ = PostMessageW(h, WM_APP_REFRESH_RUNNING, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
 }
 
 pub fn exit_macdock_cleanly() {

@@ -1498,13 +1498,14 @@ unsafe extern "system" fn settings_wnd_proc(
     {
       path: 'src/render/d2d_popovers.rs',
       language: 'rust',
-      summary: 'Zwevend Liquid Glass MacDock Startmenu, Spotlight (Alt+Space), App-kiezer, Update-dialoog met release-informatie en zwevende Dock-tooltip pill',
+      summary: 'Zwevend Tahoe Liquid Glass MacDock Startmenu (5-koloms app-raster met echte iconen & Favorieten+Alle apps), Spotlight (Alt+Space), App-kiezer met I-beam cursor & knipperende caret, Update-dialoog en zwevende Dock-tooltip pill',
       content: `use crate::dock_engine::{
     evaluate_spotlight_expression, score_spotlight_match, StartMenuCategory,
 };
 use crate::render::glass::{
-    draw_gradient_tile, draw_liquid_glass_panel, draw_tahoe_window_surface, draw_text_line,
-    make_text_format, rect_contains, rect_f, rgba, D2dSurface,
+    draw_fresnel_light_beam, draw_gradient_tile, draw_liquid_glass_panel, draw_soft_drop_shadow,
+    draw_tahoe_window_surface, draw_text_line, make_text_format, make_wrapped_text_format,
+    measure_text_width, pt, rect_contains, rect_f, rgba, D2dSurface, WM_MOUSELEAVE_CODE,
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
@@ -1517,18 +1518,20 @@ use crate::updater::{is_allowed_github_url, GITHUB_RELEASES_PAGE_URL};
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
 use crate::win32::shell_launch::{
-    copy_text_to_clipboard, hibernate_computer, launch_target, lock_workstation,
-    open_windows_search, open_windows_start, restart_computer, shutdown_computer, sleep_computer,
+    copy_text_to_clipboard, extract_icon_bitmap, hibernate_computer, launch_target,
+    lock_workstation, open_windows_search, open_windows_start, restart_computer, shutdown_computer,
+    sleep_computer,
 };
 use crate::win32::system_services::{
     enumerate_all_open_windows, focus_window, AppCandidate, RunningWindowInfo,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap1, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -1537,31 +1540,46 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Gdi::ValidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP,
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, LoadCursorW, MessageBoxW,
-    PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetWindowLongPtrW,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, IsWindow, KillTimer, LoadCursorW, MessageBoxW,
+    PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPos, ShowWindow, TrackPopupMenu, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST,
-    IDC_ARROW, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, MF_SEPARATOR, MF_STRING,
-    SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    IDC_ARROW, IDC_HAND, IDC_IBEAM, IDYES, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO, MF_SEPARATOR,
+    MF_STRING, SWP_NOACTIVATE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY,
     WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR,
-    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+const TIMER_CARET_BLINK: usize = 901;
+
 // ============================================================================
-// 1. ZWEVEND MACDOC STARTMENU (Favorieten / Geïnstalleerd / Systeem)
+// 1. ZWEVEND TAHOE LIQUID GLASS STARTMENU (5-Koloms App-raster + Echte Iconen)
 // ============================================================================
 
-const SM_W: f32 = 540.0;
-const SM_H: f32 = 480.0;
-const SM_LIST_BOTTOM: f32 = SM_H - 56.0;
+const SM_PAD_X: f32 = 24.0;
+const SM_PAD_TOP: f32 = 18.0;
+const SM_PAD_BOTTOM: f32 = 26.0;
+const SM_CARD_W: f32 = 640.0;
+const SM_CARD_H: f32 = 540.0;
+const SM_WIN_W: f32 = SM_CARD_W + SM_PAD_X * 2.0;
+const SM_WIN_H: f32 = SM_CARD_H + SM_PAD_TOP + SM_PAD_BOTTOM;
+const SM_RADIUS: f32 = 24.0;
+const SM_GRID_COLS: usize = 5;
+const SM_CELL_H: f32 = 96.0;
+const SM_CELL_GAP: f32 = 6.0;
+const SM_HEADER_H: f32 = 112.0;
+const SM_FOOTER_H: f32 = 54.0;
 
 #[derive(Clone)]
 enum StartAction {
+    FocusSearch,
+    ClearSearch,
     Tab(StartMenuCategory),
     Launch(String),
     ToggleFav(String),
@@ -1571,21 +1589,48 @@ enum StartAction {
     OpenPowerMenu,
 }
 
+#[derive(Clone)]
+struct StartGridItem {
+    app: AppCandidate,
+    tile_rect: D2D_RECT_F,
+    fav_rect: D2D_RECT_F,
+    pin_rect: D2D_RECT_F,
+    content_top_rel: f32,
+    content_bottom_rel: f32,
+    is_fav: bool,
+    is_pinned: bool,
+}
+
 struct StartMenuState {
     hwnd: HWND,
     dpi_scale: f64,
     settings: DockSettings,
     candidates: Vec<AppCandidate>,
     surface: D2dSurface,
-    title_fmt: IDWriteTextFormat,
+    section_fmt: IDWriteTextFormat,
     body_fmt: IDWriteTextFormat,
     small_fmt: IDWriteTextFormat,
+    right_fmt: IDWriteTextFormat,
     center_fmt: IDWriteTextFormat,
+    tile_label_fmt: IDWriteTextFormat,
+    badge_fmt: IDWriteTextFormat,
+    icon_cache: HashMap<String, Option<ID2D1Bitmap1>>,
     category: StartMenuCategory,
     query: String,
+    search_focused: bool,
+    caret_visible: bool,
     scroll_y: f32,
     max_scroll: f32,
+    selected_idx: usize,
+    hover_pos: Option<(f32, f32)>,
+    tracking_mouse: bool,
     suppress_deactivate_close: bool,
+    card_rect: D2D_RECT_F,
+    search_rect: D2D_RECT_F,
+    search_clear_rect: Option<D2D_RECT_F>,
+    list_top: f32,
+    list_bottom: f32,
+    grid_items: Vec<StartGridItem>,
     hits: Vec<(D2D_RECT_F, StartAction, bool)>,
 }
 
@@ -1615,32 +1660,43 @@ impl MacDockStartMenuWindow {
             let _ = RegisterClassExW(&wc);
 
             let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
-            let w_px = (SM_W as f64 * dpi_scale).round() as i32;
-            let h_px = (SM_H as f64 * dpi_scale).round() as i32;
-            let margin = (18.0 * dpi_scale).round() as i32;
-            let dock_clearance = ((settings.icon_size + settings.dock_padding * 2.0 + settings.edge_offset + 22.0) * dpi_scale).round() as i32;
+            let w_px = (SM_WIN_W as f64 * dpi_scale).round() as i32;
+            let h_px = (SM_WIN_H as f64 * dpi_scale).round() as i32;
+            let card_w_px = (SM_CARD_W as f64 * dpi_scale).round() as i32;
+            let card_h_px = (SM_CARD_H as f64 * dpi_scale).round() as i32;
+            let pad_x_px = (SM_PAD_X as f64 * dpi_scale).round() as i32;
+            let pad_top_px = (SM_PAD_TOP as f64 * dpi_scale).round() as i32;
+            let margin = (14.0 * dpi_scale).round() as i32;
+            let dock_clearance = ((settings.icon_size
+                + settings.dock_padding * 2.0
+                + settings.edge_offset
+                + 18.0)
+                * dpi_scale)
+                .round() as i32;
 
-            let (x, y) = match settings.placement {
+            let (card_x, card_y) = match settings.placement {
                 DockPlacement::Bottom => (
-                    monitor.work_area.left + (monitor.work_area.width - w_px) / 2,
-                    (monitor.work_area.top + monitor.work_area.height - h_px - dock_clearance)
+                    monitor.work_area.left + (monitor.work_area.width - card_w_px) / 2,
+                    (monitor.work_area.top + monitor.work_area.height - card_h_px - dock_clearance)
                         .max(monitor.work_area.top + margin),
                 ),
                 DockPlacement::Top => (
-                    monitor.work_area.left + (monitor.work_area.width - w_px) / 2,
+                    monitor.work_area.left + (monitor.work_area.width - card_w_px) / 2,
                     (monitor.work_area.top + dock_clearance)
-                        .min(monitor.work_area.top + monitor.work_area.height - h_px - margin),
+                        .min(monitor.work_area.top + monitor.work_area.height - card_h_px - margin),
                 ),
                 DockPlacement::Left => (
                     monitor.work_area.left + dock_clearance,
-                    monitor.work_area.top + (monitor.work_area.height - h_px) / 2,
+                    monitor.work_area.top + (monitor.work_area.height - card_h_px) / 2,
                 ),
                 DockPlacement::Right => (
-                    (monitor.work_area.left + monitor.work_area.width - w_px - dock_clearance)
+                    (monitor.work_area.left + monitor.work_area.width - card_w_px - dock_clearance)
                         .max(monitor.work_area.left + margin),
-                    monitor.work_area.top + (monitor.work_area.height - h_px) / 2,
+                    monitor.work_area.top + (monitor.work_area.height - card_h_px) / 2,
                 ),
             };
+            let x = card_x - pad_x_px;
+            let y = card_y - pad_top_px;
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -1658,20 +1714,35 @@ impl MacDockStartMenuWindow {
             )?;
 
             let surface = D2dSurface::create(hwnd, w_px as u32, h_px as u32, dpi_scale)?;
-            let title_fmt =
-                make_text_format(&surface.dwrite, 15.0, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let section_fmt =
+                make_text_format(&surface.dwrite, 10.5, 2, DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let body_fmt =
-                make_text_format(&surface.dwrite, 12.5, 1, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                make_text_format(&surface.dwrite, 13.0, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
             let small_fmt =
-                make_text_format(&surface.dwrite, 11.0, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                make_text_format(&surface.dwrite, 11.5, 0, DWRITE_TEXT_ALIGNMENT_LEADING)?;
+            let right_fmt =
+                make_text_format(&surface.dwrite, 11.2, 1, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
             let center_fmt =
                 make_text_format(&surface.dwrite, 12.0, 1, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let tile_label_fmt =
+                make_wrapped_text_format(&surface.dwrite, 11.2, 1, DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let badge_fmt =
+                make_text_format(&surface.dwrite, 11.0, 2, DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
-            let default_cat = if settings.start_menu_favorite_keys.is_empty() {
-                StartMenuCategory::Installed
-            } else {
-                StartMenuCategory::Favorites
-            };
+            let card_rect = rect_f(
+                SM_PAD_X,
+                SM_PAD_TOP,
+                SM_PAD_X + SM_CARD_W,
+                SM_PAD_TOP + SM_CARD_H,
+            );
+            let search_rect = rect_f(
+                card_rect.left + 20.0,
+                card_rect.top + 18.0,
+                card_rect.right - 20.0,
+                card_rect.top + 58.0,
+            );
+            let list_top = card_rect.top + SM_HEADER_H;
+            let list_bottom = card_rect.bottom - SM_FOOTER_H;
 
             let mut st = Box::new(StartMenuState {
                 hwnd,
@@ -1679,15 +1750,30 @@ impl MacDockStartMenuWindow {
                 settings,
                 candidates,
                 surface,
-                title_fmt,
+                section_fmt,
                 body_fmt,
                 small_fmt,
+                right_fmt,
                 center_fmt,
-                category: default_cat,
+                tile_label_fmt,
+                badge_fmt,
+                icon_cache: HashMap::new(),
+                category: StartMenuCategory::All,
                 query: String::new(),
+                search_focused: true,
+                caret_visible: true,
                 scroll_y: 0.0,
                 max_scroll: 0.0,
+                selected_idx: 0,
+                hover_pos: None,
+                tracking_mouse: false,
                 suppress_deactivate_close: false,
+                card_rect,
+                search_rect,
+                search_clear_rect: None,
+                list_top,
+                list_bottom,
+                grid_items: Vec::new(),
                 hits: Vec::new(),
             });
 
@@ -1697,6 +1783,7 @@ impl MacDockStartMenuWindow {
             let raw = Box::into_raw(st);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
+            let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             Ok(Self { hwnd })
@@ -1725,264 +1812,791 @@ impl StartMenuState {
             &self.settings.custom_tint_hex,
             self.settings.dark_mode,
         );
+        // Zuiver transparante premultiplied DirectComposition: geen zwarte DWM-hoeken, zachte slagschaduw en echt Tahoe Liquid Glass!
         apply_window_backdrop(
             self.hwnd,
-            BackdropMode::CrystalAcrylic,
+            BackdropMode::ClearTransparent,
             &self.settings.glass_material,
             self.settings.dark_mode,
-            true,
+            false,
             tint,
         );
     }
 
-    fn filtered_apps(&self) -> Vec<&AppCandidate> {
-        let q = self.query.trim().to_ascii_lowercase();
-        self.candidates
+    fn is_favorite(&self, key: &str) -> bool {
+        self.settings
+            .start_menu_favorite_keys
             .iter()
-            .filter(|c| {
-                if !q.is_empty() {
-                    return c.display_name.to_ascii_lowercase().contains(&q);
+            .any(|k| k.eq_ignore_ascii_case(key))
+    }
+
+    fn is_pinned(&self, target_path: &str) -> bool {
+        self.settings
+            .pinned_items
+            .iter()
+            .any(|p| p.target_path.eq_ignore_ascii_case(target_path))
+    }
+
+    /// Bouwt de weergavesecties op: bij 'Alles' staan Favorieten bovenaan met direct alle overige apps eronder.
+    fn build_sections(&self) -> Vec<(Option<String>, Vec<AppCandidate>)> {
+        let q = self.query.trim().to_ascii_lowercase();
+        if !q.is_empty() {
+            let mut matched: Vec<AppCandidate> = self
+                .candidates
+                .iter()
+                .filter(|c| c.display_name.to_ascii_lowercase().contains(&q))
+                .cloned()
+                .collect();
+            matched.sort_by(|a, b| {
+                let sa = score_spotlight_match(&q, &a.display_name);
+                let sb = score_spotlight_match(&q, &b.display_name);
+                sb.cmp(&sa).then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                })
+            });
+            return vec![(Some(format!("ZOEKRESULTATEN ({})", matched.len())), matched)];
+        }
+
+        match self.category {
+            StartMenuCategory::All => {
+                let mut favs = Vec::new();
+                let mut rest = Vec::new();
+                for c in &self.candidates {
+                    if self.is_favorite(&c.key) {
+                        favs.push(c.clone());
+                    } else {
+                        rest.push(c.clone());
+                    }
                 }
-                match self.category {
-                    StartMenuCategory::Favorites => self
-                        .settings
-                        .start_menu_favorite_keys
-                        .iter()
-                        .any(|k| k.eq_ignore_ascii_case(&c.key)),
-                    StartMenuCategory::Installed => !c.is_system,
-                    StartMenuCategory::System => c.is_system,
+                let mut sections = Vec::new();
+                if !favs.is_empty() {
+                    sections.push((Some(format!("FAVORIETEN  ·  {}", favs.len())), favs));
                 }
-            })
-            .collect()
+                if !rest.is_empty() {
+                    sections.push((Some(format!("ALLE APPS  ·  {}", rest.len())), rest));
+                }
+                sections
+            }
+            StartMenuCategory::Favorites => {
+                let favs: Vec<AppCandidate> = self
+                    .candidates
+                    .iter()
+                    .filter(|c| self.is_favorite(&c.key))
+                    .cloned()
+                    .collect();
+                vec![(None, favs)]
+            }
+            StartMenuCategory::Installed => {
+                let items: Vec<AppCandidate> = self
+                    .candidates
+                    .iter()
+                    .filter(|c| !c.is_system)
+                    .cloned()
+                    .collect();
+                vec![(None, items)]
+            }
+            StartMenuCategory::System => {
+                let items: Vec<AppCandidate> = self
+                    .candidates
+                    .iter()
+                    .filter(|c| c.is_system)
+                    .cloned()
+                    .collect();
+                vec![(None, items)]
+            }
+        }
+    }
+
+    unsafe fn ensure_icon_loaded(&mut self, key: &str, path: &str) {
+        if self.icon_cache.contains_key(key) {
+            return;
+        }
+        let bmp = extract_icon_bitmap(&self.surface.d2d_context, path);
+        self.icon_cache.insert(key.to_string(), bmp);
+    }
+
+    fn reset_caret_blink(&mut self) {
+        self.search_focused = true;
+        self.caret_visible = true;
+        unsafe {
+            let _ = SetTimer(self.hwnd, TIMER_CARET_BLINK, 530, None);
+        }
+    }
+
+    fn ensure_selected_visible(&mut self) {
+        let Some(item) = self.grid_items.get(self.selected_idx) else {
+            return;
+        };
+        let visible_h = (self.list_bottom - self.list_top).max(1.0);
+        if item.content_top_rel < self.scroll_y {
+            self.scroll_y = (item.content_top_rel - 6.0).max(0.0);
+        } else if item.content_bottom_rel > self.scroll_y + visible_h {
+            self.scroll_y = (item.content_bottom_rel - visible_h + 8.0).clamp(0.0, self.max_scroll);
+        }
     }
 
     unsafe fn render(&mut self) {
         self.hits.clear();
-        let ctx = &self.surface.d2d_context;
+        self.grid_items.clear();
+        self.search_clear_rect = None;
+
+        let sections = self.build_sections();
+        let total_apps: usize = sections.iter().map(|(_, list)| list.len()).sum();
+        if total_apps == 0 {
+            self.selected_idx = 0;
+        } else if self.selected_idx >= total_apps {
+            self.selected_idx = total_apps - 1;
+        }
+
+        // Vooraf zichtbare iconen lui laden (alleen apps die nog niet in cache staan)
+        let card = self.card_rect;
+        let inner_l = card.left + 18.0;
+        let inner_r = card.right - 18.0;
+        let grid_w = inner_r - inner_l;
+        let cell_w = (grid_w - SM_CELL_GAP * (SM_GRID_COLS as f32 - 1.0)) / SM_GRID_COLS as f32;
+
+        // Bereken geometrie van alle secties en cellen
+        let mut cursor_rel_y = 6.0f32;
+        let mut section_headers: Vec<(f32, String, bool)> = Vec::new();
+        for (sec_idx, (title_opt, apps)) in sections.iter().enumerate() {
+            if sec_idx > 0 && !apps.is_empty() {
+                cursor_rel_y += 8.0;
+            }
+            if let Some(title) = title_opt {
+                if !apps.is_empty() {
+                    section_headers.push((cursor_rel_y, title.clone(), sec_idx > 0));
+                    cursor_rel_y += 24.0;
+                }
+            }
+            for (i, app) in apps.iter().enumerate() {
+                let col = i % SM_GRID_COLS;
+                let row = i / SM_GRID_COLS;
+                let tile_rel_top = cursor_rel_y + (row as f32) * (SM_CELL_H + SM_CELL_GAP);
+                let tile_rel_bot = tile_rel_top + SM_CELL_H;
+                let screen_top = self.list_top + tile_rel_top - self.scroll_y;
+                let screen_bot = screen_top + SM_CELL_H;
+                let tile_l = inner_l + (col as f32) * (cell_w + SM_CELL_GAP);
+                let tile_r = tile_l + cell_w;
+                let tile_rect = rect_f(tile_l, screen_top, tile_r, screen_bot);
+                let fav_rect = rect_f(tile_r - 26.0, screen_top + 4.0, tile_r - 4.0, screen_top + 24.0);
+                let pin_rect = rect_f(tile_l + 4.0, screen_top + 4.0, tile_l + 24.0, screen_top + 24.0);
+                let is_fav = self.is_favorite(&app.key);
+                let is_pinned = self.is_pinned(&app.target_path);
+
+                if screen_bot >= self.list_top - 48.0 && screen_top <= self.list_bottom + 48.0 {
+                    let icon_key = app.target_path.to_ascii_lowercase();
+                    self.ensure_icon_loaded(&icon_key, &app.target_path);
+                }
+
+                self.grid_items.push(StartGridItem {
+                    app: app.clone(),
+                    tile_rect,
+                    fav_rect,
+                    pin_rect,
+                    content_top_rel: tile_rel_top,
+                    content_bottom_rel: tile_rel_bot,
+                    is_fav,
+                    is_pinned,
+                });
+            }
+            if !apps.is_empty() {
+                let rows = (apps.len() + SM_GRID_COLS - 1) / SM_GRID_COLS;
+                cursor_rel_y += (rows as f32) * (SM_CELL_H + SM_CELL_GAP) + 4.0;
+            }
+        }
+
+        let visible_h = (self.list_bottom - self.list_top).max(1.0);
+        self.max_scroll = (cursor_rel_y - visible_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+
+        let ctx_owned = self.surface.d2d_context.clone();
+        let ctx = &ctx_owned;
         let dark = self.settings.dark_mode;
+        let is_liquid = self
+            .settings
+            .glass_material
+            .eq_ignore_ascii_case("liquid-glass");
         let fg = if dark {
             rgba(0.96, 0.98, 1.0, 0.96)
         } else {
-            rgba(0.08, 0.12, 0.18, 0.95)
+            rgba(0.07, 0.11, 0.18, 0.96)
         };
         let muted = if dark {
-            rgba(0.76, 0.84, 0.94, 0.78)
+            rgba(0.76, 0.84, 0.94, 0.72)
         } else {
-            rgba(0.24, 0.30, 0.40, 0.78)
+            rgba(0.26, 0.33, 0.44, 0.76)
+        };
+        let accent = if dark {
+            rgba(0.22, 0.74, 0.98, 0.96)
+        } else {
+            rgba(0.02, 0.52, 0.82, 0.96)
         };
 
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, SM_W, SM_H), 18.0, dark, true);
 
-        draw_text_line(ctx, &self.title_fmt, "MacDock Startmenu", rect_f(20.0, 14.0, SM_W - 20.0, 38.0), fg);
-
-        // Zoekbalk
-        let search_r = rect_f(18.0, 46.0, SM_W - 18.0, 80.0);
-        let search_bg = if dark {
-            rgba(1.0, 1.0, 1.0, 0.10)
+        // 1. Zachte multi-laagse slagschaduw + transparante Tahoe Liquid Glass ondergrond (zonder zwarte hoeken!)
+        draw_soft_drop_shadow(ctx, card, SM_RADIUS, is_liquid, "deep");
+        let (tr, tg, tb) = resolve_tint_rgb(
+            &self.settings.dock_tint,
+            &self.settings.custom_tint_hex,
+            dark,
+        );
+        let base_col = if dark {
+            rgba(
+                (12.0 / 255.0) * 0.74 + tr * 0.26,
+                (18.0 / 255.0) * 0.74 + tg * 0.26,
+                (32.0 / 255.0) * 0.74 + tb * 0.26,
+                if is_liquid { 0.74 } else { 0.86 },
+            )
         } else {
-            rgba(1.0, 1.0, 1.0, 0.56)
+            rgba(
+                (244.0 / 255.0) * 0.78 + tr * 0.22,
+                (248.0 / 255.0) * 0.78 + tg * 0.22,
+                (254.0 / 255.0) * 0.78 + tb * 0.22,
+                if is_liquid { 0.80 } else { 0.90 },
+            )
         };
-        if let Ok(sb) = ctx.CreateSolidColorBrush(&search_bg, None) {
+        if let Ok(bg_b) = ctx.CreateSolidColorBrush(&base_col, None) {
             ctx.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
-                    rect: search_r,
-                    radiusX: 10.0,
-                    radiusY: 10.0,
+                    rect: card,
+                    radiusX: SM_RADIUS,
+                    radiusY: SM_RADIUS,
                 },
-                &sb,
+                &bg_b,
             );
         }
-        let search_text = if self.query.is_empty() {
-            "Typ om apps te zoeken... (Esc sluit)".to_string()
-        } else {
-            format!("{}|", self.query)
-        };
-        draw_text_line(
-            ctx,
-            &self.body_fmt,
-            &search_text,
-            rect_f(30.0, 46.0, SM_W - 30.0, 80.0),
-            if self.query.is_empty() { muted } else { fg },
-        );
+        draw_liquid_glass_panel(ctx, card, SM_RADIUS, &self.settings, 0.86, false);
 
-        // 3 Categorie-tabs
-        let cats = [
-            ("Favorieten", StartMenuCategory::Favorites),
-            ("Geïnstalleerd", StartMenuCategory::Installed),
-            ("Systeem", StartMenuCategory::System),
-        ];
-        let tab_w = (SM_W - 36.0 - 12.0) / 3.0;
-        for (i, (lbl, cat)) in cats.iter().enumerate() {
-            let tx = 18.0 + i as f32 * (tab_w + 6.0);
-            let tr = rect_f(tx, 90.0, tx + tab_w, 120.0);
-            let sel = self.category == *cat && self.query.trim().is_empty();
-            let bg = if sel {
-                rgba(0.18, 0.62, 0.96, 0.88)
-            } else if dark {
-                rgba(1.0, 1.0, 1.0, 0.09)
+        // 2. Zoekbalk met focusring, loep-icoon, knipperende DirectWrite caret en wis-knop
+        let search_r = self.search_rect;
+        let search_hovered = self
+            .hover_pos
+            .map(|(hx, hy)| rect_contains(search_r, hx, hy))
+            .unwrap_or(false);
+        let search_bg = if dark {
+            rgba(1.0, 1.0, 1.0, if self.search_focused { 0.13 } else if search_hovered { 0.11 } else { 0.085 })
+        } else {
+            rgba(1.0, 1.0, 1.0, if self.search_focused { 0.76 } else { 0.60 })
+        };
+        let search_rim = if self.search_focused {
+            rgba(0.22, 0.74, 0.98, if dark { 0.78 } else { 0.85 })
+        } else if dark {
+            rgba(1.0, 1.0, 1.0, 0.18)
+        } else {
+            rgba(0.10, 0.16, 0.28, 0.16)
+        };
+        let search_rr = D2D1_ROUNDED_RECT {
+            rect: search_r,
+            radiusX: 12.0,
+            radiusY: 12.0,
+        };
+        if let Ok(sb) = ctx.CreateSolidColorBrush(&search_bg, None) {
+            ctx.FillRoundedRectangle(&search_rr, &sb);
+        }
+        if let Ok(sr) = ctx.CreateSolidColorBrush(&search_rim, None) {
+            ctx.DrawRoundedRectangle(
+                &search_rr,
+                &sr,
+                if self.search_focused { 1.35 } else { 1.0 },
+                None,
+            );
+        }
+
+        // Vector loep-icoon links in de zoekbalk
+        let lx = search_r.left + 19.0;
+        let ly = (search_r.top + search_r.bottom) * 0.5;
+        let icon_col = if self.search_focused { accent } else { muted };
+        if let Ok(lb) = ctx.CreateSolidColorBrush(&icon_col, None) {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(lx - 1.5, ly - 1.5),
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                &lb,
+                1.6,
+                None,
+            );
+            ctx.DrawLine(pt(lx + 2.2, ly + 2.2), pt(lx + 6.0, ly + 6.0), &lb, 1.8, None);
+        }
+
+        let text_left = search_r.left + 36.0;
+        let text_right = if self.query.is_empty() {
+            search_r.right - 16.0
+        } else {
+            search_r.right - 40.0
+        };
+        let text_rect = rect_f(text_left, search_r.top, text_right, search_r.bottom);
+
+        if self.query.is_empty() {
+            draw_text_line(
+                ctx,
+                &self.body_fmt,
+                "Zoek apps en programma's...",
+                rect_f(text_left + 3.0, search_r.top, text_right, search_r.bottom),
+                muted,
+            );
+        } else {
+            draw_text_line(ctx, &self.body_fmt, &self.query, text_rect, fg);
+
+            let clr_r = rect_f(
+                search_r.right - 30.0,
+                search_r.top + 9.0,
+                search_r.right - 8.0,
+                search_r.bottom - 9.0,
+            );
+            let clr_hov = self
+                .hover_pos
+                .map(|(hx, hy)| rect_contains(clr_r, hx, hy))
+                .unwrap_or(false);
+            let clr_bg = if dark {
+                rgba(1.0, 1.0, 1.0, if clr_hov { 0.24 } else { 0.14 })
             } else {
-                rgba(0.10, 0.16, 0.26, 0.09)
+                rgba(0.10, 0.16, 0.28, if clr_hov { 0.20 } else { 0.11 })
             };
-            if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
+            if let Ok(cb) = ctx.CreateSolidColorBrush(&clr_bg, None) {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
-                        rect: tr,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        rect: clr_r,
+                        radiusX: 11.0,
+                        radiusY: 11.0,
                     },
-                    &b,
+                    &cb,
                 );
+            }
+            draw_text_line(ctx, &self.badge_fmt, "×", clr_r, fg);
+            self.search_clear_rect = Some(clr_r);
+            self.hits.push((clr_r, StartAction::ClearSearch, false));
+        }
+
+        // Knipperende verticale invoercaret op exacte DirectWrite-positie
+        if self.search_focused && self.caret_visible {
+            let measured = measure_text_width(
+                &self.surface.dwrite,
+                &self.body_fmt,
+                &self.query,
+                (text_right - text_left).max(1.0),
+                search_r.bottom - search_r.top,
+            );
+            let caret_x = (text_left + measured + 0.5).min(text_right - 2.0);
+            if let Ok(cb) = ctx.CreateSolidColorBrush(&accent, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(caret_x, search_r.top + 9.0, caret_x + 1.8, search_r.bottom - 9.0),
+                        radiusX: 0.9,
+                        radiusY: 0.9,
+                    },
+                    &cb,
+                );
+            }
+        }
+        self.hits.push((search_r, StartAction::FocusSearch, false));
+
+        // 3. Compact gesegmenteerde filterbalk (Alles | Favorieten | Geïnstalleerd | Systeem) + rustige telling rechts
+        let seg_track = rect_f(
+            card.left + 20.0,
+            card.top + 68.0,
+            card.left + 408.0,
+            card.top + 98.0,
+        );
+        let track_bg = if dark {
+            rgba(1.0, 1.0, 1.0, 0.065)
+        } else {
+            rgba(0.08, 0.14, 0.24, 0.075)
+        };
+        if let Ok(tb) = ctx.CreateSolidColorBrush(&track_bg, None) {
+            ctx.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: seg_track,
+                    radiusX: 9.0,
+                    radiusY: 9.0,
+                },
+                &tb,
+            );
+        }
+        let cats = [
+            ("Alles", StartMenuCategory::All, 74.0f32),
+            ("Favorieten", StartMenuCategory::Favorites, 96.0f32),
+            ("Geïnstalleerd", StartMenuCategory::Installed, 118.0f32),
+            ("Systeem", StartMenuCategory::System, 88.0f32),
+        ];
+        let mut tx = seg_track.left + 3.0;
+        for (lbl, cat, w) in cats {
+            let tr = rect_f(tx, seg_track.top + 3.0, tx + w, seg_track.bottom - 3.0);
+            let sel = self.category == cat && self.query.trim().is_empty();
+            let hov = self
+                .hover_pos
+                .map(|(hx, hy)| rect_contains(tr, hx, hy))
+                .unwrap_or(false);
+            if sel || hov {
+                let bg = if sel {
+                    rgba(0.10, 0.56, 0.96, 0.92)
+                } else if dark {
+                    rgba(1.0, 1.0, 1.0, 0.09)
+                } else {
+                    rgba(0.08, 0.14, 0.24, 0.09)
+                };
+                if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: tr,
+                            radiusX: 6.5,
+                            radiusY: 6.5,
+                        },
+                        &b,
+                    );
+                }
             }
             draw_text_line(
                 ctx,
                 &self.center_fmt,
                 lbl,
                 tr,
-                if sel { rgba(1.0, 1.0, 1.0, 0.98) } else { fg },
+                if sel {
+                    rgba(1.0, 1.0, 1.0, 0.99)
+                } else if hov {
+                    fg
+                } else {
+                    muted
+                },
             );
-            self.hits.push((tr, StartAction::Tab(*cat), false));
+            self.hits.push((tr, StartAction::Tab(cat), false));
+            tx += w + 2.0;
         }
 
-        // Scrollbare app-lijst
-        let list_top = 132.0;
-        let list_bottom = SM_LIST_BOTTOM;
-        ctx.PushAxisAlignedClip(
-            &rect_f(14.0, list_top, SM_W - 14.0, list_bottom),
-            D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+        let count_lbl = if total_apps == 1 {
+            "1 app".to_string()
+        } else {
+            format!("{} apps", total_apps)
+        };
+        draw_text_line(
+            ctx,
+            &self.right_fmt,
+            &count_lbl,
+            rect_f(seg_track.right + 12.0, seg_track.top, card.right - 22.0, seg_track.bottom),
+            muted,
         );
 
-        let apps: Vec<AppCandidate> = self.filtered_apps().into_iter().cloned().collect();
-        let mut y = list_top - self.scroll_y;
-        if apps.is_empty() {
-            let empty_msg = if self.category == StartMenuCategory::Favorites && self.query.is_empty() {
-                "Nog geen favorieten. Klik op ★ bij een geïnstalleerde app."
+        // 4. Scrollbaar 5-koloms Launchpad app-iconenraster
+        let clip_rect = rect_f(card.left + 12.0, self.list_top, card.right - 12.0, self.list_bottom);
+        ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        if self.grid_items.is_empty() {
+            let empty_msg = if !self.query.trim().is_empty() {
+                format!("Geen apps gevonden voor '{}'", self.query.trim())
+            } else if self.category == StartMenuCategory::Favorites {
+                "Nog geen favorieten. Beweeg over een app bij Alles en klik op ★.".to_string()
             } else {
-                "Geen applicaties gevonden."
+                "Geen applicaties gevonden.".to_string()
             };
-            draw_text_line(ctx, &self.small_fmt, empty_msg, rect_f(24.0, list_top + 16.0, SM_W - 24.0, list_top + 42.0), muted);
+            draw_text_line(
+                ctx,
+                &self.center_fmt,
+                &empty_msg,
+                rect_f(inner_l, self.list_top + 90.0, inner_r, self.list_top + 122.0),
+                muted,
+            );
         } else {
-            let row_bg = if dark {
-                rgba(1.0, 1.0, 1.0, 0.07)
+            let sep_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.10)
             } else {
-                rgba(1.0, 1.0, 1.0, 0.44)
+                rgba(0.08, 0.14, 0.24, 0.10)
             };
-            for app in &apps {
-                let row_r = rect_f(18.0, y, SM_W - 18.0, y + 42.0);
-                if row_r.bottom >= list_top - 10.0 && row_r.top <= list_bottom + 10.0 {
-                    if let Ok(rb) = ctx.CreateSolidColorBrush(&row_bg, None) {
-                        ctx.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: row_r,
-                                radiusX: 9.0,
-                                radiusY: 9.0,
-                            },
-                            &rb,
+
+            // Sectiekoppen (FAVORIETEN · N / ALLE APPS · N)
+            for (rel_y, title, with_divider) in &section_headers {
+                let sy = self.list_top + *rel_y - self.scroll_y;
+                if sy + 24.0 < self.list_top - 8.0 || sy > self.list_bottom + 8.0 {
+                    continue;
+                }
+                if *with_divider {
+                    if let Ok(sb) = ctx.CreateSolidColorBrush(&sep_col, None) {
+                        ctx.DrawLine(
+                            pt(inner_l + 4.0, sy - 4.0),
+                            pt(inner_r - 4.0, sy - 4.0),
+                            &sb,
+                            1.0,
+                            None,
                         );
                     }
-                    draw_text_line(ctx, &self.body_fmt, &app.display_name, rect_f(30.0, y + 3.0, SM_W - 118.0, y + 23.0), fg);
-                    draw_text_line(ctx, &self.small_fmt, &app.source_label, rect_f(30.0, y + 22.0, SM_W - 118.0, y + 39.0), muted);
+                }
+                draw_text_line(
+                    ctx,
+                    &self.section_fmt,
+                    title,
+                    rect_f(inner_l + 4.0, sy, inner_r - 4.0, sy + 20.0),
+                    muted,
+                );
+            }
 
-                    let fav_r = rect_f(SM_W - 104.0, y + 7.0, SM_W - 68.0, y + 35.0);
-                    let is_fav = self
-                        .settings
-                        .start_menu_favorite_keys
-                        .iter()
-                        .any(|k| k.eq_ignore_ascii_case(&app.key));
-                    let fav_col = if is_fav {
-                        rgba(0.98, 0.76, 0.16, 0.96)
+            // App-tegels
+            for (idx, item) in self.grid_items.iter().enumerate() {
+                let tr = item.tile_rect;
+                if tr.bottom < self.list_top - 12.0 || tr.top > self.list_bottom + 12.0 {
+                    continue;
+                }
+
+                let is_hovered = self
+                    .hover_pos
+                    .map(|(hx, hy)| {
+                        hy >= self.list_top
+                            && hy <= self.list_bottom
+                            && rect_contains(tr, hx, hy)
+                    })
+                    .unwrap_or(false);
+                let is_selected = idx == self.selected_idx;
+
+                if is_hovered || is_selected {
+                    let tile_bg = if is_hovered {
+                        if dark {
+                            rgba(1.0, 1.0, 1.0, 0.13)
+                        } else {
+                            rgba(0.08, 0.14, 0.24, 0.09)
+                        }
+                    } else if dark {
+                        rgba(0.22, 0.72, 0.98, 0.14)
+                    } else {
+                        rgba(0.04, 0.52, 0.88, 0.11)
+                    };
+                    let tile_rim = if is_selected && !is_hovered {
+                        rgba(0.32, 0.78, 1.0, 0.45)
+                    } else if dark {
+                        rgba(1.0, 1.0, 1.0, 0.22)
+                    } else {
+                        rgba(0.08, 0.14, 0.24, 0.14)
+                    };
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 14.0,
+                        radiusY: 14.0,
+                    };
+                    if let Ok(tb) = ctx.CreateSolidColorBrush(&tile_bg, None) {
+                        ctx.FillRoundedRectangle(&rr, &tb);
+                    }
+                    if let Ok(rb) = ctx.CreateSolidColorBrush(&tile_rim, None) {
+                        ctx.DrawRoundedRectangle(&rr, &rb, 1.0, None);
+                    }
+                }
+
+                // Echt Windows app-icoon (44×44) of Tahoe monogram-tegel als fallback
+                let icon_sz = 44.0f32;
+                let icon_l = (tr.left + tr.right - icon_sz) * 0.5;
+                let icon_t = tr.top + 11.0;
+                let icon_r = rect_f(icon_l, icon_t, icon_l + icon_sz, icon_t + icon_sz);
+
+                let icon_key = item.app.target_path.to_ascii_lowercase();
+                if let Some(Some(bmp)) = self.icon_cache.get(&icon_key) {
+                    ctx.DrawBitmap(
+                        bmp,
+                        Some(&icon_r),
+                        1.0,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        None,
+                        None,
+                    );
+                } else {
+                    let initial = item
+                        .app
+                        .display_name
+                        .chars()
+                        .next()
+                        .unwrap_or('A')
+                        .to_uppercase()
+                        .to_string();
+                    let hue = (item.app.display_name.bytes().fold(0u32, |a, b| a.wrapping_add(b as u32)) % 4) as usize;
+                    let (c0, c1) = match hue {
+                        0 => (rgba(0.20, 0.68, 0.96, 0.95), rgba(0.14, 0.40, 0.84, 0.95)),
+                        1 => (rgba(0.46, 0.48, 0.96, 0.95), rgba(0.28, 0.30, 0.78, 0.95)),
+                        2 => (rgba(0.14, 0.76, 0.60, 0.95), rgba(0.08, 0.50, 0.48, 0.95)),
+                        _ => (rgba(0.32, 0.44, 0.58, 0.95), rgba(0.18, 0.25, 0.36, 0.95)),
+                    };
+                    draw_gradient_tile(ctx, icon_r, 11.0, c0, c1);
+                    draw_text_line(ctx, &self.center_fmt, &initial, icon_r, rgba(1.0, 1.0, 1.0, 0.98));
+                }
+
+                // Gecentreerd 2-regelig app-label onder het icoon
+                let lbl_rect = rect_f(tr.left + 5.0, icon_r.bottom + 6.0, tr.right - 5.0, tr.bottom - 4.0);
+                draw_text_line(ctx, &self.tile_label_fmt, &item.app.display_name, lbl_rect, fg);
+
+                // Compacte hover-acties: ★ Favoriet (rechtsboven) & +/✓ Dock Pin (linksboven)
+                if is_hovered || item.is_fav {
+                    let fav_hov = self
+                        .hover_pos
+                        .map(|(hx, hy)| rect_contains(item.fav_rect, hx, hy))
+                        .unwrap_or(false);
+                    if is_hovered {
+                        let fbg = if dark {
+                            rgba(0.06, 0.09, 0.16, if fav_hov { 0.82 } else { 0.52 })
+                        } else {
+                            rgba(1.0, 1.0, 1.0, if fav_hov { 0.92 } else { 0.72 })
+                        };
+                        if let Ok(fb) = ctx.CreateSolidColorBrush(&fbg, None) {
+                            ctx.FillRoundedRectangle(
+                                &D2D1_ROUNDED_RECT {
+                                    rect: item.fav_rect,
+                                    radiusX: 6.0,
+                                    radiusY: 6.0,
+                                },
+                                &fb,
+                            );
+                        }
+                    }
+                    let star_col = if item.is_fav {
+                        rgba(0.99, 0.78, 0.18, 0.98)
                     } else {
                         muted
                     };
-                    draw_text_line(ctx, &self.center_fmt, "★", fav_r, fav_col);
+                    draw_text_line(ctx, &self.badge_fmt, "★", item.fav_rect, star_col);
+                }
 
-                    let pin_r = rect_f(SM_W - 62.0, y + 7.0, SM_W - 24.0, y + 35.0);
-                    if let Ok(pb) = ctx.CreateSolidColorBrush(&rgba(0.14, 0.64, 0.56, 0.84), None) {
+                if is_hovered {
+                    let pin_hov = self
+                        .hover_pos
+                        .map(|(hx, hy)| rect_contains(item.pin_rect, hx, hy))
+                        .unwrap_or(false);
+                    let pbg = if item.is_pinned {
+                        rgba(0.14, 0.72, 0.56, 0.86)
+                    } else if pin_hov {
+                        rgba(0.14, 0.62, 0.96, 0.92)
+                    } else if dark {
+                        rgba(0.06, 0.09, 0.16, 0.56)
+                    } else {
+                        rgba(1.0, 1.0, 1.0, 0.78)
+                    };
+                    if let Ok(pb) = ctx.CreateSolidColorBrush(&pbg, None) {
                         ctx.FillRoundedRectangle(
                             &D2D1_ROUNDED_RECT {
-                                rect: pin_r,
-                                radiusX: 7.0,
-                                radiusY: 7.0,
+                                rect: item.pin_rect,
+                                radiusX: 6.0,
+                                radiusY: 6.0,
                             },
                             &pb,
                         );
                     }
-                    draw_text_line(ctx, &self.center_fmt, "+", pin_r, rgba(1.0, 1.0, 1.0, 0.98));
+                    draw_text_line(
+                        ctx,
+                        &self.badge_fmt,
+                        if item.is_pinned { "✓" } else { "+" },
+                        item.pin_rect,
+                        if item.is_pinned || pin_hov || dark {
+                            rgba(1.0, 1.0, 1.0, 0.98)
+                        } else {
+                            fg
+                        },
+                    );
+                }
 
-                    self.hits.push((fav_r, StartAction::ToggleFav(app.key.clone()), true));
+                // Hit-zones (kleine knoppen eerst zodat klik op ★/+ geen app start)
+                self.hits.push((item.fav_rect, StartAction::ToggleFav(item.app.key.clone()), true));
+                if !item.is_pinned {
                     self.hits.push((
-                        pin_r,
-                        StartAction::Pin(app.target_path.clone(), app.display_name.clone()),
-                        true,
-                    ));
-                    self.hits.push((
-                        rect_f(row_r.left, row_r.top, fav_r.left - 4.0, row_r.bottom),
-                        StartAction::Launch(app.target_path.clone()),
+                        item.pin_rect,
+                        StartAction::Pin(item.app.target_path.clone(), item.app.display_name.clone()),
                         true,
                     ));
                 }
-                y += 48.0;
+                self.hits.push((tr, StartAction::Launch(item.app.target_path.clone()), true));
             }
         }
         ctx.PopAxisAlignedClip();
 
-        let total_h = (y + self.scroll_y) - list_top;
-        self.max_scroll = (total_h - (list_bottom - list_top)).max(0.0);
-        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
+        // Dunne pijlloze Tahoe scroll-indicator
+        if self.max_scroll > 1.0 {
+            let ratio = (visible_h / cursor_rel_y.max(visible_h)).clamp(0.14, 0.9);
+            let thumb_h = visible_h * ratio;
+            let thumb_y = self.list_top + (visible_h - thumb_h) * (self.scroll_y / self.max_scroll);
+            let thumb_col = if dark {
+                rgba(1.0, 1.0, 1.0, 0.28)
+            } else {
+                rgba(0.10, 0.16, 0.28, 0.24)
+            };
+            if let Ok(tb) = ctx.CreateSolidColorBrush(&thumb_col, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(card.right - 10.0, thumb_y, card.right - 6.0, thumb_y + thumb_h),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    &tb,
+                );
+            }
+        }
 
-        // Footer met Windows Start, Vergrendelen en Aan/Uit energie-opties (incl. Sluimerstand)
+        // 5. Slanke voetbalk met Windows Start, Vergrendelen en Aan/Uit ▾
         let sep_col = if dark {
             rgba(1.0, 1.0, 1.0, 0.12)
         } else {
             rgba(0.08, 0.14, 0.24, 0.12)
         };
         if let Ok(sb) = ctx.CreateSolidColorBrush(&sep_col, None) {
-            ctx.FillRectangle(&rect_f(18.0, SM_H - 48.0, SM_W - 18.0, SM_H - 47.0), &sb);
+            ctx.FillRectangle(
+                &rect_f(card.left + 18.0, self.list_bottom + 2.0, card.right - 18.0, self.list_bottom + 3.0),
+                &sb,
+            );
         }
 
-        let btn_bg = if dark {
-            rgba(1.0, 1.0, 1.0, 0.09)
-        } else {
-            rgba(0.10, 0.16, 0.26, 0.09)
-        };
-        let power_bg = if dark {
-            rgba(0.92, 0.34, 0.36, 0.22)
-        } else {
-            rgba(0.86, 0.24, 0.28, 0.14)
-        };
+        let footer_y0 = card.bottom - 41.0;
+        let footer_y1 = card.bottom - 13.0;
         let footer_btns = [
             (
-                rect_f(18.0, SM_H - 40.0, 134.0, SM_H - 12.0),
+                rect_f(card.left + 20.0, footer_y0, card.left + 142.0, footer_y1),
                 "Windows Start",
-                btn_bg,
+                false,
                 StartAction::OpenWindowsStart,
             ),
             (
-                rect_f(SM_W - 228.0, SM_H - 40.0, SM_W - 118.0, SM_H - 12.0),
+                rect_f(card.right - 234.0, footer_y0, card.right - 122.0, footer_y1),
                 "Vergrendelen",
-                btn_bg,
+                false,
                 StartAction::LockPc,
             ),
             (
-                rect_f(SM_W - 110.0, SM_H - 40.0, SM_W - 18.0, SM_H - 12.0),
+                rect_f(card.right - 114.0, footer_y0, card.right - 20.0, footer_y1),
                 "Aan/Uit ▾",
-                power_bg,
+                true,
                 StartAction::OpenPowerMenu,
             ),
         ];
-        for (br, label, bg, action) in footer_btns {
+        for (br, label, is_power, action) in footer_btns {
+            let hov = self
+                .hover_pos
+                .map(|(hx, hy)| rect_contains(br, hx, hy))
+                .unwrap_or(false);
+            let bg = if is_power {
+                if dark {
+                    rgba(0.98, 0.27, 0.23, if hov { 0.34 } else { 0.20 })
+                } else {
+                    rgba(0.90, 0.22, 0.24, if hov { 0.24 } else { 0.14 })
+                }
+            } else if dark {
+                rgba(1.0, 1.0, 1.0, if hov { 0.15 } else { 0.08 })
+            } else {
+                rgba(0.08, 0.14, 0.24, if hov { 0.14 } else { 0.07 })
+            };
             if let Ok(b) = ctx.CreateSolidColorBrush(&bg, None) {
                 ctx.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: br,
-                        radiusX: 8.0,
-                        radiusY: 8.0,
+                        radiusX: 8.5,
+                        radiusY: 8.5,
                     },
                     &b,
                 );
             }
-            draw_text_line(ctx, &self.center_fmt, label, br, fg);
+            let lbl_col = if is_power {
+                if dark {
+                    rgba(1.0, 0.72, 0.70, 0.98)
+                } else {
+                    rgba(0.76, 0.12, 0.18, 0.96)
+                }
+            } else {
+                fg
+            };
+            draw_text_line(ctx, &self.center_fmt, label, br, lbl_col);
             self.hits.push((br, action, false));
         }
 
@@ -2068,12 +2682,65 @@ unsafe extern "system" fn start_menu_wnd_proc(
 ) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut StartMenuState;
     match msg {
-        WM_NCHITTEST => LRESULT(1),
-        WM_SETCURSOR => {
-            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(arrow);
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+                    let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (sx - rc.left) as f32 / dpi;
+                    let ly = (sy - rc.top) as f32 / dpi;
+                    if rect_contains(st.card_rect, lx, ly) {
+                        return LRESULT(1); // HTCLIENT
+                    }
+                    return LRESULT(-1); // HTTRANSPARENT buiten slagschaduw
+                }
             }
             LRESULT(1)
+        }
+        WM_SETCURSOR => {
+            let mut desired = IDC_ARROW;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut cur = POINT::default();
+                let mut rc = RECT::default();
+                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (cur.x - rc.left) as f32 / dpi;
+                    let ly = (cur.y - rc.top) as f32 / dpi;
+                    if st
+                        .search_clear_rect
+                        .map(|r| rect_contains(r, lx, ly))
+                        .unwrap_or(false)
+                    {
+                        desired = IDC_HAND;
+                    } else if rect_contains(st.search_rect, lx, ly) {
+                        desired = IDC_IBEAM;
+                    } else if st.hits.iter().any(|(r, act, scrollable)| {
+                        !matches!(act, StartAction::FocusSearch)
+                            && (!*scrollable || (ly >= st.list_top && ly <= st.list_bottom))
+                            && rect_contains(*r, lx, ly)
+                    }) {
+                        desired = IDC_HAND;
+                    }
+                }
+            }
+            if let Ok(c) = LoadCursorW(None, desired) {
+                SetCursor(c);
+            }
+            LRESULT(1)
+        }
+        WM_TIMER => {
+            if !ptr.is_null() && wparam.0 == TIMER_CARET_BLINK {
+                let st = &mut *ptr;
+                if st.search_focused {
+                    st.caret_visible = !st.caret_visible;
+                    st.render();
+                }
+            }
+            LRESULT(0)
         }
         WM_PAINT => {
             let _ = ValidateRect(hwnd, None);
@@ -2092,10 +2759,46 @@ unsafe extern "system" fn start_menu_wnd_proc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // Sluit zwevend Startmenu automatisch bij klik buiten het venster
+            let active = (wparam.0 & 0xFFFF) != 0;
             let suppress = !ptr.is_null() && (*ptr).suppress_deactivate_close;
-            if (wparam.0 & 0xFFFF) == 0 && !suppress {
+            if !active && !suppress {
                 let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            } else if active && !ptr.is_null() {
+                let st = &mut *ptr;
+                st.reset_caret_blink();
+                st.render();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                if !st.tracking_mouse {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    let _ = TrackMouseEvent(&mut tme);
+                    st.tracking_mouse = true;
+                }
+                let dpi = st.dpi_scale as f32;
+                let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
+                let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
+                st.hover_pos = Some((x, y));
+                st.render();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE_CODE => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.tracking_mouse = false;
+                if st.hover_pos.is_some() {
+                    st.hover_pos = None;
+                    st.render();
+                }
             }
             LRESULT(0)
         }
@@ -2103,8 +2806,71 @@ unsafe extern "system" fn start_menu_wnd_proc(
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 let delta = ((wparam.0 >> 16) as i16) as f32;
-                st.scroll_y = (st.scroll_y - delta * 0.35).clamp(0.0, st.max_scroll);
+                st.scroll_y = (st.scroll_y - delta * 0.45).clamp(0.0, st.max_scroll);
                 st.render();
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                let vk = wparam.0 as u16;
+                if vk == VK_ESCAPE.0 {
+                    if !st.query.is_empty() {
+                        st.query.clear();
+                        st.scroll_y = 0.0;
+                        st.selected_idx = 0;
+                        st.reset_caret_blink();
+                        st.render();
+                    } else {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                } else if vk == VK_TAB.0 {
+                    st.category = match st.category {
+                        StartMenuCategory::All => StartMenuCategory::Favorites,
+                        StartMenuCategory::Favorites => StartMenuCategory::Installed,
+                        StartMenuCategory::Installed => StartMenuCategory::System,
+                        StartMenuCategory::System => StartMenuCategory::All,
+                    };
+                    st.query.clear();
+                    st.scroll_y = 0.0;
+                    st.selected_idx = 0;
+                    st.render();
+                } else if vk == VK_RIGHT.0 {
+                    if !st.grid_items.is_empty() && st.selected_idx + 1 < st.grid_items.len() {
+                        st.selected_idx += 1;
+                        st.ensure_selected_visible();
+                        st.render();
+                    }
+                } else if vk == VK_LEFT.0 {
+                    if st.selected_idx > 0 {
+                        st.selected_idx -= 1;
+                        st.ensure_selected_visible();
+                        st.render();
+                    }
+                } else if vk == VK_DOWN.0 {
+                    if !st.grid_items.is_empty() {
+                        st.selected_idx =
+                            (st.selected_idx + SM_GRID_COLS).min(st.grid_items.len() - 1);
+                        st.ensure_selected_visible();
+                        st.render();
+                    }
+                } else if vk == VK_UP.0 {
+                    if st.selected_idx >= SM_GRID_COLS {
+                        st.selected_idx -= SM_GRID_COLS;
+                        st.ensure_selected_visible();
+                        st.render();
+                    } else if st.selected_idx > 0 {
+                        st.selected_idx = 0;
+                        st.ensure_selected_visible();
+                        st.render();
+                    }
+                } else if vk == VK_RETURN.0 {
+                    if let Some(item) = st.grid_items.get(st.selected_idx).cloned() {
+                        launch_target(&item.app.target_path, None, None);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -2115,12 +2881,16 @@ unsafe extern "system" fn start_menu_wnd_proc(
                     if ch == '\\u{08}' {
                         st.query.pop();
                         st.scroll_y = 0.0;
+                        st.selected_idx = 0;
+                        st.reset_caret_blink();
                         st.render();
-                    } else if ch == '\\u{1b}' {
-                        let _ = DestroyWindow(hwnd);
+                    } else if ch == '\\u{1b}' || ch == '\\r' || ch == '\\n' || ch == '\\t' {
+                        // Afgehandeld in WM_KEYDOWN
                     } else if !ch.is_control() && st.query.len() < 48 {
                         st.query.push(ch);
                         st.scroll_y = 0.0;
+                        st.selected_idx = 0;
+                        st.reset_caret_blink();
                         st.render();
                     }
                 }
@@ -2134,16 +2904,30 @@ unsafe extern "system" fn start_menu_wnd_proc(
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
                 let hits = st.hits.clone();
+                let mut handled = false;
                 for (r, action, scrollable) in hits {
-                    if scrollable && (y < 132.0 || y > SM_LIST_BOTTOM) {
+                    if scrollable && (y < st.list_top || y > st.list_bottom) {
                         continue;
                     }
                     if rect_contains(r, x, y) {
+                        handled = true;
                         match action {
+                            StartAction::FocusSearch => {
+                                st.reset_caret_blink();
+                                st.render();
+                            }
+                            StartAction::ClearSearch => {
+                                st.query.clear();
+                                st.scroll_y = 0.0;
+                                st.selected_idx = 0;
+                                st.reset_caret_blink();
+                                st.render();
+                            }
                             StartAction::Tab(cat) => {
                                 st.category = cat;
                                 st.query.clear();
                                 st.scroll_y = 0.0;
+                                st.selected_idx = 0;
                                 st.render();
                             }
                             StartAction::ToggleFav(k) => toggle_start_favorite(&k),
@@ -2169,6 +2953,10 @@ unsafe extern "system" fn start_menu_wnd_proc(
                         break;
                     }
                 }
+                if !handled && rect_contains(st.card_rect, x, y) {
+                    st.search_focused = false;
+                    st.render();
+                }
             }
             LRESULT(0)
         }
@@ -2177,6 +2965,7 @@ unsafe extern "system" fn start_menu_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
             if !ptr.is_null() {
                 let _ = Box::from_raw(ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -2198,6 +2987,7 @@ const AP_H: f32 = 520.0;
 #[derive(Clone)]
 enum PickerAction {
     Close,
+    FocusSearch,
     Browse,
     Pin(String, String),
 }
@@ -2213,9 +3003,12 @@ struct AppPickerState {
     small_fmt: IDWriteTextFormat,
     center_fmt: IDWriteTextFormat,
     query: String,
+    search_focused: bool,
+    caret_visible: bool,
     scroll_y: f32,
     max_scroll: f32,
     close_rect: D2D_RECT_F,
+    search_rect: D2D_RECT_F,
     hits: Vec<(D2D_RECT_F, PickerAction, bool)>,
 }
 
@@ -2292,9 +3085,12 @@ impl AppPickerWindow {
                 small_fmt,
                 center_fmt,
                 query: String::new(),
+                search_focused: true,
+                caret_visible: true,
                 scroll_y: 0.0,
                 max_scroll: 0.0,
                 close_rect: rect_f(AP_W - 42.0, 10.0, AP_W - 14.0, 36.0),
+                search_rect: rect_f(18.0, 48.0, AP_W - 196.0, 82.0),
                 hits: Vec::new(),
             });
 
@@ -2304,6 +3100,7 @@ impl AppPickerWindow {
             let raw = Box::into_raw(st);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
+            let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             Ok(Self { hwnd })
@@ -2384,30 +3181,71 @@ impl AppPickerState {
         draw_text_line(ctx, &self.center_fmt, "×", self.close_rect, fg);
         self.hits.push((self.close_rect, PickerAction::Close, false));
 
-        // Zoekbalk + Bladeren-knop
-        let search_r = rect_f(18.0, 48.0, AP_W - 196.0, 82.0);
-        if let Ok(sb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, if dark { 0.10 } else { 0.56 }), None) {
-            ctx.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: search_r,
-                    radiusX: 10.0,
-                    radiusY: 10.0,
-                },
-                &sb,
+        // Zoekbalk + focusring + knipperende DirectWrite caret + Bladeren-knop
+        let search_r = self.search_rect;
+        let search_rr = D2D1_ROUNDED_RECT {
+            rect: search_r,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        if let Ok(sb) = ctx.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, if dark { 0.11 } else { 0.64 }), None) {
+            ctx.FillRoundedRectangle(&search_rr, &sb);
+        }
+        let search_rim = if self.search_focused {
+            rgba(0.22, 0.74, 0.98, 0.82)
+        } else if dark {
+            rgba(1.0, 1.0, 1.0, 0.16)
+        } else {
+            rgba(0.10, 0.16, 0.28, 0.16)
+        };
+        if let Ok(sr) = ctx.CreateSolidColorBrush(&search_rim, None) {
+            ctx.DrawRoundedRectangle(&search_rr, &sr, if self.search_focused { 1.3 } else { 1.0 }, None);
+        }
+        let text_l = search_r.left + 12.0;
+        let text_r = search_r.right - 10.0;
+        if self.query.is_empty() {
+            draw_text_line(
+                ctx,
+                &self.body_fmt,
+                "Zoek geïnstalleerde app...",
+                rect_f(text_l + 3.0, search_r.top, text_r, search_r.bottom),
+                muted,
+            );
+        } else {
+            draw_text_line(
+                ctx,
+                &self.body_fmt,
+                &self.query,
+                rect_f(text_l, search_r.top, text_r, search_r.bottom),
+                fg,
             );
         }
-        let q_text = if self.query.is_empty() {
-            "Zoek geïnstalleerde app...".to_string()
-        } else {
-            format!("{}|", self.query)
-        };
-        draw_text_line(
-            ctx,
-            &self.body_fmt,
-            &q_text,
-            rect_f(30.0, 48.0, search_r.right - 10.0, 82.0),
-            if self.query.is_empty() { muted } else { fg },
-        );
+        if self.search_focused && self.caret_visible {
+            let w = measure_text_width(
+                &self.surface.dwrite,
+                &self.body_fmt,
+                &self.query,
+                (text_r - text_l).max(1.0),
+                search_r.bottom - search_r.top,
+            );
+            let cx = (text_l + w + 0.5).min(text_r - 2.0);
+            let caret_col = if dark {
+                rgba(0.22, 0.74, 0.98, 0.96)
+            } else {
+                rgba(0.02, 0.52, 0.82, 0.96)
+            };
+            if let Ok(cb) = ctx.CreateSolidColorBrush(&caret_col, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(cx, search_r.top + 7.0, cx + 1.8, search_r.bottom - 7.0),
+                        radiusX: 0.9,
+                        radiusY: 0.9,
+                    },
+                    &cb,
+                );
+            }
+        }
+        self.hits.push((search_r, PickerAction::FocusSearch, false));
 
         let browse_r = rect_f(AP_W - 186.0, 48.0, AP_W - 18.0, 82.0);
         if let Ok(bb) = ctx.CreateSolidColorBrush(&rgba(0.16, 0.60, 0.94, 0.88), None) {
@@ -2535,10 +3373,40 @@ unsafe extern "system" fn app_picker_wnd_proc(
             LRESULT(1)
         }
         WM_SETCURSOR => {
-            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(arrow);
+            let mut desired = IDC_ARROW;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut cur = POINT::default();
+                let mut rc = RECT::default();
+                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (cur.x - rc.left) as f32 / dpi;
+                    let ly = (cur.y - rc.top) as f32 / dpi;
+                    if rect_contains(st.search_rect, lx, ly) {
+                        desired = IDC_IBEAM;
+                    } else if st.hits.iter().any(|(r, act, scrollable)| {
+                        !matches!(act, PickerAction::FocusSearch)
+                            && (!*scrollable || (ly >= 96.0 && ly <= AP_H - 16.0))
+                            && rect_contains(*r, lx, ly)
+                    }) {
+                        desired = IDC_HAND;
+                    }
+                }
+            }
+            if let Ok(c) = LoadCursorW(None, desired) {
+                SetCursor(c);
             }
             LRESULT(1)
+        }
+        WM_TIMER => {
+            if !ptr.is_null() && wparam.0 == TIMER_CARET_BLINK {
+                let st = &mut *ptr;
+                if st.search_focused {
+                    st.caret_visible = !st.caret_visible;
+                    st.render();
+                }
+            }
+            LRESULT(0)
         }
         WM_PAINT => {
             let _ = ValidateRect(hwnd, None);
@@ -2572,12 +3440,18 @@ unsafe extern "system" fn app_picker_wnd_proc(
                     if ch == '\\u{08}' {
                         st.query.pop();
                         st.scroll_y = 0.0;
+                        st.search_focused = true;
+                        st.caret_visible = true;
+                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
                         st.render();
                     } else if ch == '\\u{1b}' {
                         let _ = DestroyWindow(hwnd);
                     } else if !ch.is_control() && st.query.len() < 48 {
                         st.query.push(ch);
                         st.scroll_y = 0.0;
+                        st.search_focused = true;
+                        st.caret_visible = true;
+                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
                         st.render();
                     }
                 }
@@ -2597,6 +3471,7 @@ unsafe extern "system" fn app_picker_wnd_proc(
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
                 let hits = st.hits.clone();
+                let mut focused_search = false;
                 for (r, action, scrollable) in hits {
                     if scrollable && (y < 96.0 || y > AP_H - 16.0) {
                         continue;
@@ -2606,11 +3481,22 @@ unsafe extern "system" fn app_picker_wnd_proc(
                             PickerAction::Close => {
                                 let _ = DestroyWindow(hwnd);
                             }
+                            PickerAction::FocusSearch => {
+                                focused_search = true;
+                                st.search_focused = true;
+                                st.caret_visible = true;
+                                let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
+                                st.render();
+                            }
                             PickerAction::Browse => browse_and_pin_app(hwnd),
                             PickerAction::Pin(path, name) => pin_app_path(&path, Some(&name)),
                         }
                         break;
                     }
+                }
+                if !focused_search && !rect_contains(st.search_rect, x, y) && st.search_focused {
+                    st.search_focused = false;
+                    st.render();
                 }
             }
             LRESULT(0)
@@ -2620,6 +3506,7 @@ unsafe extern "system" fn app_picker_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
             if !ptr.is_null() {
                 let _ = Box::from_raw(ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -2805,8 +3692,13 @@ unsafe extern "system" fn tooltip_wnd_proc(
 // 4. MACDOC SPOTLIGHT (Alt+Space: Open Vensters, Apps, Rekenmachine & Acties)
 // ============================================================================
 
+const SP_PAD_X: f32 = 22.0;
+const SP_PAD_TOP: f32 = 16.0;
+const SP_PAD_BOTTOM: f32 = 26.0;
 const SP_W: f32 = 660.0;
 const SP_H: f32 = 500.0;
+const SP_WIN_W: f32 = SP_W + SP_PAD_X * 2.0;
+const SP_WIN_H: f32 = SP_H + SP_PAD_TOP + SP_PAD_BOTTOM;
 
 #[derive(Clone)]
 enum SpotlightExec {
@@ -2848,6 +3740,10 @@ struct SpotlightState {
     badge_fmt: IDWriteTextFormat,
     right_fmt: IDWriteTextFormat,
     query: String,
+    search_focused: bool,
+    caret_visible: bool,
+    card_rect: D2D_RECT_F,
+    search_rect: D2D_RECT_F,
     results: Vec<SpotlightItem>,
     row_rects: Vec<D2D_RECT_F>,
     selected: usize,
@@ -2880,11 +3776,15 @@ impl MacDockSpotlightWindow {
             let _ = RegisterClassExW(&wc);
 
             let dpi_scale = (monitor.dpi_scale_percent as f64 / 100.0).max(1.0);
-            let w_px = (SP_W as f64 * dpi_scale).round() as i32;
-            let h_px = (SP_H as f64 * dpi_scale).round() as i32;
-            let x = monitor.work_area.left + (monitor.work_area.width - w_px) / 2;
+            let w_px = (SP_WIN_W as f64 * dpi_scale).round() as i32;
+            let h_px = (SP_WIN_H as f64 * dpi_scale).round() as i32;
+            let card_w_px = (SP_W as f64 * dpi_scale).round() as i32;
+            let pad_x_px = (SP_PAD_X as f64 * dpi_scale).round() as i32;
+            let pad_top_px = (SP_PAD_TOP as f64 * dpi_scale).round() as i32;
+            let x = monitor.work_area.left + (monitor.work_area.width - card_w_px) / 2 - pad_x_px;
             let y = (monitor.work_area.top + (monitor.work_area.height as f64 * 0.16).round() as i32)
-                .max(monitor.work_area.top + (38.0 * dpi_scale).round() as i32);
+                .max(monitor.work_area.top + (38.0 * dpi_scale).round() as i32)
+                - pad_top_px;
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
@@ -2913,6 +3813,13 @@ impl MacDockSpotlightWindow {
             let right_fmt =
                 make_text_format(&surface.dwrite, 11.0, 1, DWRITE_TEXT_ALIGNMENT_TRAILING)?;
 
+            let card_rect = rect_f(SP_PAD_X, SP_PAD_TOP, SP_PAD_X + SP_W, SP_PAD_TOP + SP_H);
+            let search_rect = rect_f(
+                card_rect.left + 12.0,
+                card_rect.top + 8.0,
+                card_rect.right - 104.0,
+                card_rect.top + 58.0,
+            );
             let open_windows = enumerate_all_open_windows();
             let mut st = Box::new(SpotlightState {
                 hwnd,
@@ -2927,6 +3834,10 @@ impl MacDockSpotlightWindow {
                 badge_fmt,
                 right_fmt,
                 query: String::new(),
+                search_focused: true,
+                caret_visible: true,
+                card_rect,
+                search_rect,
                 results: Vec::new(),
                 row_rects: Vec::new(),
                 selected: 0,
@@ -2940,6 +3851,7 @@ impl MacDockSpotlightWindow {
             let raw = Box::into_raw(st);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
 
+            let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
             Ok(Self { hwnd })
@@ -2966,10 +3878,10 @@ impl SpotlightState {
         );
         apply_window_backdrop(
             self.hwnd,
-            BackdropMode::CrystalAcrylic,
+            BackdropMode::ClearTransparent,
             &self.settings.glass_material,
             self.settings.dark_mode,
-            true,
+            false,
             tint,
         );
     }
@@ -3185,29 +4097,67 @@ impl SpotlightState {
             rgba(0.06, 0.09, 0.16, 0.12)
         };
 
+        let card = self.card_rect;
+        let ox = card.left;
+        let oy = card.top;
+        let is_liquid = self
+            .settings
+            .glass_material
+            .eq_ignore_ascii_case("liquid-glass");
+
         ctx.BeginDraw();
         ctx.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
-        draw_tahoe_window_surface(ctx, rect_f(0.0, 0.0, SP_W, SP_H), 20.0, dark, true);
+        draw_soft_drop_shadow(ctx, card, 20.0, is_liquid, "deep");
+        draw_tahoe_window_surface(ctx, card, 20.0, dark, true);
+        draw_fresnel_light_beam(ctx, card.left + 20.0, card.right - 20.0, card.top + 1.0, 1.3, dark);
 
-        // Zoekbalk bovenaan
+        // Zoekbalk bovenaan met knipperende DirectWrite caret
         let accent = rgba(0.22, 0.74, 0.97, 0.96);
-        draw_text_line(ctx, &self.input_fmt, "⌕", rect_f(20.0, 14.0, 44.0, 52.0), accent);
+        draw_text_line(ctx, &self.input_fmt, "⌕", rect_f(ox + 20.0, oy + 14.0, ox + 44.0, oy + 52.0), accent);
 
-        let prompt = if self.query.is_empty() {
-            "Zoek open vensters, apps, berekeningen (128 * 4.5) of acties...".to_string()
+        let text_l = ox + 48.0;
+        let text_r = card.right - 106.0;
+        if self.query.is_empty() {
+            draw_text_line(
+                ctx,
+                &self.input_fmt,
+                "Zoek open vensters, apps, berekeningen (128 * 4.5) of acties...",
+                rect_f(text_l + 3.0, oy + 14.0, text_r, oy + 52.0),
+                muted,
+            );
         } else {
-            format!("{}|", self.query)
-        };
-        draw_text_line(
-            ctx,
-            &self.input_fmt,
-            &prompt,
-            rect_f(48.0, 14.0, SP_W - 106.0, 52.0),
-            if self.query.is_empty() { muted } else { fg },
-        );
+            draw_text_line(
+                ctx,
+                &self.input_fmt,
+                &self.query,
+                rect_f(text_l, oy + 14.0, text_r, oy + 52.0),
+                fg,
+            );
+        }
+
+        if self.search_focused && self.caret_visible {
+            let w = measure_text_width(
+                &self.surface.dwrite,
+                &self.input_fmt,
+                &self.query,
+                (text_r - text_l).max(1.0),
+                38.0,
+            );
+            let cx = (text_l + w + 0.5).min(text_r - 2.0);
+            if let Ok(cb) = ctx.CreateSolidColorBrush(&accent, None) {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: rect_f(cx, oy + 20.0, cx + 1.9, oy + 46.0),
+                        radiusX: 0.95,
+                        radiusY: 0.95,
+                    },
+                    &cb,
+                );
+            }
+        }
 
         // Alt+Space chip
-        let chip_r = rect_f(SP_W - 96.0, 22.0, SP_W - 18.0, 44.0);
+        let chip_r = rect_f(card.right - 96.0, oy + 22.0, card.right - 18.0, oy + 44.0);
         let chip_bg = if dark {
             rgba(1.0, 1.0, 1.0, 0.10)
         } else {
@@ -3226,8 +4176,8 @@ impl SpotlightState {
         draw_text_line(ctx, &self.badge_fmt, "Alt+Space", chip_r, muted);
 
         if let Ok(sb) = ctx.CreateSolidColorBrush(&sep, None) {
-            ctx.FillRectangle(&rect_f(14.0, 62.0, SP_W - 14.0, 63.0), &sb);
-            ctx.FillRectangle(&rect_f(14.0, SP_H - 36.0, SP_W - 14.0, SP_H - 35.0), &sb);
+            ctx.FillRectangle(&rect_f(ox + 14.0, oy + 62.0, card.right - 14.0, oy + 63.0), &sb);
+            ctx.FillRectangle(&rect_f(ox + 14.0, card.bottom - 36.0, card.right - 14.0, card.bottom - 35.0), &sb);
         }
 
         // Resultatenlijst (max 8 rijen)
@@ -3236,13 +4186,13 @@ impl SpotlightState {
                 ctx,
                 &self.sub_fmt,
                 "Geen overeenkomende vensters, apps of systeemacties gevonden.",
-                rect_f(24.0, 82.0, SP_W - 24.0, 108.0),
+                rect_f(ox + 24.0, oy + 82.0, card.right - 24.0, oy + 108.0),
                 muted,
             );
         } else {
-            let mut y = 72.0;
+            let mut y = oy + 72.0;
             for (idx, item) in self.results.iter().enumerate() {
-                let row_r = rect_f(12.0, y, SP_W - 12.0, y + 46.0);
+                let row_r = rect_f(ox + 12.0, y, card.right - 12.0, y + 46.0);
                 let is_sel = idx == self.selected;
                 if is_sel {
                     let sel_bg = if dark {
@@ -3265,7 +4215,7 @@ impl SpotlightState {
                 }
 
                 // Kleuraccent-tegel links
-                let icon_r = rect_f(22.0, y + 8.0, 52.0, y + 38.0);
+                let icon_r = rect_f(ox + 22.0, y + 8.0, ox + 52.0, y + 38.0);
                 let mut tile_col = item.badge_color;
                 tile_col.a = if dark { 0.22 } else { 0.16 };
                 if let Ok(tb) = ctx.CreateSolidColorBrush(&tile_col, None) {
@@ -3290,19 +4240,19 @@ impl SpotlightState {
                     ctx,
                     &self.title_fmt,
                     &item.title,
-                    rect_f(62.0, y + 5.0, SP_W - 134.0, y + 25.0),
+                    rect_f(ox + 62.0, y + 5.0, card.right - 134.0, y + 25.0),
                     fg,
                 );
                 draw_text_line(
                     ctx,
                     &self.sub_fmt,
                     &item.subtitle,
-                    rect_f(62.0, y + 24.0, SP_W - 134.0, y + 42.0),
+                    rect_f(ox + 62.0, y + 24.0, card.right - 134.0, y + 42.0),
                     muted,
                 );
 
                 // Categorie-badge rechts
-                let badge_r = rect_f(SP_W - 124.0, y + 13.0, SP_W - 22.0, y + 33.0);
+                let badge_r = rect_f(card.right - 124.0, y + 13.0, card.right - 22.0, y + 33.0);
                 if let Ok(bb) = ctx.CreateSolidColorBrush(&tile_col, None) {
                     ctx.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
@@ -3325,7 +4275,7 @@ impl SpotlightState {
             ctx,
             &self.sub_fmt,
             "↑↓ Navigeren   •   Enter Openen / Kopiëren   •   Esc Sluiten",
-            rect_f(18.0, SP_H - 32.0, SP_W - 140.0, SP_H - 6.0),
+            rect_f(ox + 18.0, card.bottom - 32.0, card.right - 140.0, card.bottom - 6.0),
             muted,
         );
         let ver_str = format!("MacDock v{}", crate::APP_VERSION);
@@ -3333,7 +4283,7 @@ impl SpotlightState {
             ctx,
             &self.right_fmt,
             &ver_str,
-            rect_f(SP_W - 140.0, SP_H - 32.0, SP_W - 18.0, SP_H - 6.0),
+            rect_f(card.right - 140.0, card.bottom - 32.0, card.right - 18.0, card.bottom - 6.0),
             muted,
         );
 
@@ -3438,12 +4388,55 @@ unsafe extern "system" fn spotlight_wnd_proc(
 ) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut SpotlightState;
     match msg {
-        WM_NCHITTEST => LRESULT(1),
-        WM_SETCURSOR => {
-            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(arrow);
+        WM_NCHITTEST => {
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut rc = RECT::default();
+                if GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let sx = ((lparam.0 & 0xFFFF) as i16) as i32;
+                    let sy = (((lparam.0 >> 16) & 0xFFFF) as i16) as i32;
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (sx - rc.left) as f32 / dpi;
+                    let ly = (sy - rc.top) as f32 / dpi;
+                    if rect_contains(st.card_rect, lx, ly) {
+                        return LRESULT(1);
+                    }
+                    return LRESULT(-1);
+                }
             }
             LRESULT(1)
+        }
+        WM_SETCURSOR => {
+            let mut desired = IDC_ARROW;
+            if !ptr.is_null() {
+                let st = &*ptr;
+                let mut cur = POINT::default();
+                let mut rc = RECT::default();
+                if GetCursorPos(&mut cur).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let dpi = st.dpi_scale as f32;
+                    let lx = (cur.x - rc.left) as f32 / dpi;
+                    let ly = (cur.y - rc.top) as f32 / dpi;
+                    if rect_contains(st.search_rect, lx, ly) {
+                        desired = IDC_IBEAM;
+                    } else if st.row_rects.iter().any(|r| rect_contains(*r, lx, ly)) {
+                        desired = IDC_HAND;
+                    }
+                }
+            }
+            if let Ok(c) = LoadCursorW(None, desired) {
+                SetCursor(c);
+            }
+            LRESULT(1)
+        }
+        WM_TIMER => {
+            if !ptr.is_null() && wparam.0 == TIMER_CARET_BLINK {
+                let st = &mut *ptr;
+                if st.search_focused {
+                    st.caret_visible = !st.caret_visible;
+                    st.render();
+                }
+            }
+            LRESULT(0)
         }
         WM_PAINT => {
             let _ = ValidateRect(hwnd, None);
@@ -3488,6 +4481,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     if ch == '\\u{08}' {
                         st.query.pop();
                         st.selected = 0;
+                        st.search_focused = true;
+                        st.caret_visible = true;
+                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
                         st.rebuild_results();
                         st.render();
                     } else if ch == '\\u{1b}' || ch == '\\r' || ch == '\\n' || ch == '\\t' {
@@ -3495,6 +4491,9 @@ unsafe extern "system" fn spotlight_wnd_proc(
                     } else if !ch.is_control() && st.query.len() < 80 {
                         st.query.push(ch);
                         st.selected = 0;
+                        st.search_focused = true;
+                        st.caret_visible = true;
+                        let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
                         st.rebuild_results();
                         st.render();
                     }
@@ -3526,14 +4525,21 @@ unsafe extern "system" fn spotlight_wnd_proc(
                 let dpi = st.dpi_scale as f32;
                 let x = ((lparam.0 & 0xFFFF) as i16) as f32 / dpi;
                 let y = (((lparam.0 >> 16) & 0xFFFF) as i16) as f32 / dpi;
-                let rects = st.row_rects.clone();
-                for (i, r) in rects.iter().enumerate() {
-                    if rect_contains(*r, x, y) {
-                        st.selected = i;
-                        if st.execute_selected(hwnd) {
-                            let _ = DestroyWindow(hwnd);
+                if rect_contains(st.search_rect, x, y) {
+                    st.search_focused = true;
+                    st.caret_visible = true;
+                    let _ = SetTimer(hwnd, TIMER_CARET_BLINK, 530, None);
+                    st.render();
+                } else {
+                    let rects = st.row_rects.clone();
+                    for (i, r) in rects.iter().enumerate() {
+                        if rect_contains(*r, x, y) {
+                            st.selected = i;
+                            if st.execute_selected(hwnd) {
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            break;
                         }
-                        break;
                     }
                 }
             }
@@ -3544,6 +4550,7 @@ unsafe extern "system" fn spotlight_wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            let _ = KillTimer(hwnd, TIMER_CARET_BLINK);
             if !ptr.is_null() {
                 let _ = Box::from_raw(ptr);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -4318,14 +5325,14 @@ unsafe extern "system" fn update_wnd_proc(
 };
 use crate::settings::{resolve_tint_rgb, DockPlacement, DockSettings};
 use crate::state::{
-    browse_and_pin_app, current_settings, exit_macdock_cleanly, on_context_menu_closed,
-    open_app_picker_window, open_settings_window, pin_app_path, toggle_spotlight_window,
-    update_settings, WM_APP_SETTINGS_CHANGED,
+    browse_and_pin_app, current_settings, exit_macdock_cleanly, notify_docks_refresh_running,
+    on_context_menu_closed, open_app_picker_window, open_settings_window, pin_app_path,
+    toggle_spotlight_window, update_settings, WM_APP_SETTINGS_CHANGED,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::enumerate_monitors;
 use crate::win32::shell_launch::{launch_target, open_windows_search};
-use crate::win32::system_services::empty_recycle_bin;
+use crate::win32::system_services::{close_app_gracefully, empty_recycle_bin, force_quit_app};
 use crate::win32::taskbar::restore_all_taskbars_safe;
 use windows::core::{w, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -4346,9 +5353,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, GetWindowRect, IsWindow,
     LoadCursorW, PostMessageW, RegisterClassExW, SetCursor, SetForegroundWindow,
-    SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SW_SHOW,
-    WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
-    WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
+    SetWindowLongPtrW, ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, IDC_HAND,
+    SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSEXW, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -4377,6 +5384,8 @@ pub enum ContextMenuAction {
     ExitMacDock,
     UnpinItem(usize),
     PinRunning { name: String, path: String },
+    QuitApp { target_exe: String, hwnd: Option<isize> },
+    ForceQuitApp { target_exe: String, pid: Option<u32> },
     OpenTrash,
     EmptyTrash,
 }
@@ -4390,6 +5399,8 @@ pub enum MenuIconKind {
     RestoreTaskbar,
     ToggleTaskbar,
     Exit,
+    CloseApp,
+    ForceQuit,
     Unpin,
     Pin,
     TrashOpen,
@@ -5269,6 +6280,42 @@ unsafe fn draw_menu_icon(
             );
             ctx.DrawLine(pt(cx, cy - 6.0), pt(cx, cy - 0.5), &brush, 1.6, None);
         }
+        MenuIconKind::CloseApp => {
+            ctx.DrawEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy),
+                    radiusX: 5.4,
+                    radiusY: 5.4,
+                },
+                &brush,
+                1.35,
+                None,
+            );
+            ctx.DrawLine(pt(cx - 2.6, cy - 2.6), pt(cx + 2.6, cy + 2.6), &brush, 1.45, None);
+            ctx.DrawLine(pt(cx + 2.6, cy - 2.6), pt(cx - 2.6, cy + 2.6), &brush, 1.45, None);
+        }
+        MenuIconKind::ForceQuit => {
+            // Waarschuwings-stop icoon (achthoek/ruit + uitroepteken) voor geforceerd afsluiten
+            ctx.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: rect_f(cx - 5.5, cy - 5.5, cx + 5.5, cy + 5.5),
+                    radiusX: 2.8,
+                    radiusY: 2.8,
+                },
+                &brush,
+                1.45,
+                None,
+            );
+            ctx.DrawLine(pt(cx, cy - 3.0), pt(cx, cy + 0.8), &brush, 1.65, None);
+            ctx.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: pt(cx, cy + 3.0),
+                    radiusX: 1.0,
+                    radiusY: 1.0,
+                },
+                &brush,
+            );
+        }
         MenuIconKind::Unpin => {
             ctx.DrawLine(pt(cx - 4.2, cy - 4.2), pt(cx + 4.2, cy + 4.2), &brush, 1.6, None);
             ctx.DrawLine(pt(cx + 4.2, cy - 4.2), pt(cx - 4.2, cy + 4.2), &brush, 1.6, None);
@@ -5373,6 +6420,15 @@ fn execute_context_menu_action(action: ContextMenuAction, owner_hwnd: HWND) {
         ContextMenuAction::PinRunning { name, path } => {
             pin_app_path(&path, Some(&name));
         }
+        ContextMenuAction::QuitApp { target_exe, hwnd } => {
+            let fallback = hwnd.map(|h| HWND(h as *mut core::ffi::c_void));
+            let _ = close_app_gracefully(&target_exe, fallback);
+            notify_docks_refresh_running();
+        }
+        ContextMenuAction::ForceQuitApp { target_exe, pid } => {
+            let _ = force_quit_app(&target_exe, pid);
+            notify_docks_refresh_running();
+        }
         ContextMenuAction::OpenTrash => {
             launch_target("shell:RecycleBinFolder", None, None);
         }
@@ -5414,8 +6470,13 @@ unsafe extern "system" fn context_menu_wnd_proc(
             LRESULT(1)
         }
         WM_SETCURSOR => {
-            if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
-                SetCursor(arrow);
+            let desired = if !ptr.is_null() && (*ptr).hovered_hit.is_some() {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
+            if let Ok(cur) = LoadCursorW(None, desired) {
+                SetCursor(cur);
             }
             LRESULT(1)
         }

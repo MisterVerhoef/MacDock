@@ -177,15 +177,15 @@ using WinForms = System.Windows.Forms;
 
 [assembly: AssemblyTitle("MacDock voor Windows 11")]
 [assembly: AssemblyProduct("MacDock")]
-[assembly: AssemblyVersion("0.4.0.0")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
-[assembly: AssemblyInformationalVersion("0.4.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
+[assembly: AssemblyFileVersion("0.5.0.0")]
+[assembly: AssemblyInformationalVersion("0.5.0")]
 
 namespace MacDock.Native
 {
     public static class AppMetadata
     {
-        public const string Version = "0.4.0";
+        public const string Version = "0.5.0";
         public const string SingleInstanceMutexName = "Local\\\\MacDock_SingleInstance_Mutex_v1";
         public const string ActivateMessageName = "MacDock_ActivateExistingInstance_v1";
         public const string GitHubOwner = "MisterVerhoef";
@@ -212,9 +212,10 @@ namespace MacDock.Native
 
     public enum StartMenuCategory
     {
-        Favorites = 0,
-        Installed = 1,
-        System = 2
+        All = 0,
+        Favorites = 1,
+        Installed = 2,
+        System = 3
     }
 
     [DataContract]
@@ -1646,6 +1647,79 @@ ${seededPinsNativeCSharp}
             return false;
         }
 
+        private static readonly HashSet<string> ProtectedSystemProcessNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "explorer",
+            "dwm",
+            "csrss",
+            "winlogon",
+            "wininit",
+            "smss",
+            "services",
+            "lsass",
+            "svchost",
+            "sihost",
+            "ctfmon",
+            "taskhostw",
+            "shellexperiencehost",
+            "startmenuexperiencehost",
+            "searchhost",
+            "searchapp",
+            "textinputhost",
+            "lockapp",
+            "runtimebroker",
+            "applicationframehost",
+            "taskmgr",
+            "system",
+            "registry",
+            "idle",
+            "macdock",
+            "macdock-rust"
+        };
+
+        public static bool IsProtectedSystemProcess(string exeOrStem)
+        {
+            if (string.IsNullOrWhiteSpace(exeOrStem)) return true;
+            try
+            {
+                string trimmed = exeOrStem.Trim();
+                string stem = Path.GetFileNameWithoutExtension(trimmed);
+                if (string.IsNullOrWhiteSpace(stem)) stem = trimmed;
+                return ProtectedSystemProcessNames.Contains(stem);
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        public bool IsAppRunning(string targetPath)
+        {
+            string normalizedTarget = DockItemIdentity.NormalizePath(targetPath);
+            if (string.IsNullOrWhiteSpace(normalizedTarget)) return false;
+            string targetStem = string.Empty;
+            try { targetStem = Path.GetFileNameWithoutExtension(targetPath ?? string.Empty); } catch { }
+
+            List<RunningWindowInfo> wins = GetOpenWindows();
+            foreach (RunningWindowInfo w in wins)
+            {
+                if (string.Equals(w.NormalizedPath, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+                if (!string.IsNullOrWhiteSpace(targetStem) && !string.IsNullOrWhiteSpace(w.ExecutablePath))
+                {
+                    string winStem = string.Empty;
+                    try { winStem = Path.GetFileNameWithoutExtension(w.ExecutablePath); } catch { }
+                    if (string.Equals(winStem, targetStem, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         public void CloseWindow(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
@@ -1654,6 +1728,97 @@ ${seededPinsNativeCSharp}
                 PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
             }
             catch { }
+        }
+
+        public int CloseAppGracefully(string targetPath, IntPtr fallbackHwnd)
+        {
+            string normalizedTarget = DockItemIdentity.NormalizePath(targetPath);
+            string targetStem = string.Empty;
+            try { targetStem = Path.GetFileNameWithoutExtension(targetPath ?? string.Empty); } catch { }
+
+            int closed = 0;
+            HashSet<long> posted = new HashSet<long>();
+            List<RunningWindowInfo> wins = GetOpenWindows();
+            foreach (RunningWindowInfo w in wins)
+            {
+                bool matches = !string.IsNullOrWhiteSpace(normalizedTarget) &&
+                    string.Equals(w.NormalizedPath, normalizedTarget, StringComparison.OrdinalIgnoreCase);
+                if (!matches && !string.IsNullOrWhiteSpace(targetStem) && !string.IsNullOrWhiteSpace(w.ExecutablePath))
+                {
+                    string winStem = string.Empty;
+                    try { winStem = Path.GetFileNameWithoutExtension(w.ExecutablePath); } catch { }
+                    matches = string.Equals(winStem, targetStem, StringComparison.OrdinalIgnoreCase);
+                }
+                if (matches && w.Hwnd != IntPtr.Zero && posted.Add(w.Hwnd.ToInt64()))
+                {
+                    CloseWindow(w.Hwnd);
+                    closed++;
+                }
+            }
+
+            if (closed == 0 && fallbackHwnd != IntPtr.Zero)
+            {
+                CloseWindow(fallbackHwnd);
+                closed = 1;
+            }
+            return closed;
+        }
+
+        public int ForceQuitApp(string targetPath, int fallbackPid)
+        {
+            if (!string.IsNullOrWhiteSpace(targetPath) && IsProtectedSystemProcess(targetPath))
+            {
+                return 0;
+            }
+
+            string normalizedTarget = DockItemIdentity.NormalizePath(targetPath);
+            string targetStem = string.Empty;
+            try { targetStem = Path.GetFileNameWithoutExtension(targetPath ?? string.Empty); } catch { }
+
+            int currentPid = Process.GetCurrentProcess().Id;
+            HashSet<int> pidsToKill = new HashSet<int>();
+
+            List<RunningWindowInfo> wins = GetOpenWindows();
+            foreach (RunningWindowInfo w in wins)
+            {
+                if (w.IsUwpFrame) continue;
+                bool matches = !string.IsNullOrWhiteSpace(normalizedTarget) &&
+                    string.Equals(w.NormalizedPath, normalizedTarget, StringComparison.OrdinalIgnoreCase);
+                if (!matches && !string.IsNullOrWhiteSpace(targetStem) && !string.IsNullOrWhiteSpace(w.ExecutablePath))
+                {
+                    string winStem = string.Empty;
+                    try { winStem = Path.GetFileNameWithoutExtension(w.ExecutablePath); } catch { }
+                    matches = string.Equals(winStem, targetStem, StringComparison.OrdinalIgnoreCase);
+                }
+                if (matches && w.ProcessId > 4 && w.ProcessId != currentPid)
+                {
+                    pidsToKill.Add(w.ProcessId);
+                }
+            }
+
+            if (pidsToKill.Count == 0 && fallbackPid > 4 && fallbackPid != currentPid)
+            {
+                pidsToKill.Add(fallbackPid);
+            }
+
+            int killed = 0;
+            foreach (int pid in pidsToKill)
+            {
+                try
+                {
+                    using (Process proc = Process.GetProcessById(pid))
+                    {
+                        string procName = proc.ProcessName ?? string.Empty;
+                        if (IsProtectedSystemProcess(procName)) continue;
+                        string procExe = TryGetProcessExecutablePath(pid);
+                        if (!string.IsNullOrWhiteSpace(procExe) && IsProtectedSystemProcess(procExe)) continue;
+                        proc.Kill();
+                        killed++;
+                    }
+                }
+                catch { }
+            }
+            return killed;
         }
 
         private static string DeriveFriendlyAppName(string title, string procName, bool isUwpFrame)
@@ -2456,18 +2621,29 @@ ${seededPinsNativeCSharp}
             Border searchBorder = new Border();
             searchBorder.Background = bgSurface;
             searchBorder.BorderBrush = borderBrush;
-            searchBorder.BorderThickness = new Thickness(1);
-            searchBorder.CornerRadius = new CornerRadius(8);
+            searchBorder.BorderThickness = new Thickness(1.2);
+            searchBorder.CornerRadius = new CornerRadius(9);
             searchBorder.Padding = new Thickness(10, 6, 10, 6);
+            searchBorder.Cursor = Cursors.IBeam;
+
+            Brush focusBorderBrush = new SolidColorBrush(dark ? Color.FromRgb(56, 189, 248) : Color.FromRgb(2, 132, 199));
 
             _searchBox = new TextBox();
             _searchBox.Background = Brushes.Transparent;
             _searchBox.Foreground = fgPrimary;
-            _searchBox.CaretBrush = fgPrimary;
+            _searchBox.CaretBrush = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199));
             _searchBox.BorderThickness = new Thickness(0);
             _searchBox.FontSize = 13;
+            _searchBox.Cursor = Cursors.IBeam;
             _searchBox.ToolTip = "Typ een app-naam om te filteren";
             _searchBox.TextChanged += delegate(object s, TextChangedEventArgs e) { RenderList(); };
+            _searchBox.GotKeyboardFocus += delegate { searchBorder.BorderBrush = focusBorderBrush; };
+            _searchBox.LostKeyboardFocus += delegate { searchBorder.BorderBrush = borderBrush; };
+            searchBorder.MouseLeftButtonDown += delegate
+            {
+                _searchBox.Focus();
+                Keyboard.Focus(_searchBox);
+            };
             searchBorder.Child = _searchBox;
             Grid.SetColumn(searchBorder, 0);
             searchRow.Children.Add(searchBorder);
@@ -2564,7 +2740,19 @@ ${seededPinsNativeCSharp}
             Loaded += delegate(object s, RoutedEventArgs e)
             {
                 RenderList();
-                _searchBox.Focus();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _searchBox.Focus();
+                    Keyboard.Focus(_searchBox);
+                }), DispatcherPriority.Input);
+            };
+            Activated += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    _searchBox.Focus();
+                    Keyboard.Focus(_searchBox);
+                }), DispatcherPriority.Input);
             };
         }
 
@@ -6343,6 +6531,7 @@ ${seededPinsNativeCSharp}
 
         private readonly Border _shellCard;
         private readonly TranslateTransform _openSlideTransform = new TranslateTransform(0, 0);
+        private readonly Border _searchBarBorder;
         private readonly TextBox _searchBox;
         private readonly TextBlock _searchPlaceholder;
         private readonly Border _clearSearchBtn;
@@ -6353,7 +6542,9 @@ ${seededPinsNativeCSharp}
 
         private List<AppCandidate> _allApps = new List<AppCandidate>();
         private List<AppCandidate> _visibleApps = new List<AppCandidate>();
-        private StartMenuCategory _activeCategory = StartMenuCategory.Favorites;
+        private List<Border> _tileBorders = new List<Border>();
+        private int _selectedIndex = 0;
+        private StartMenuCategory _activeCategory = StartMenuCategory.All;
         private bool _suppressDeactivateClose = false;
         private bool _isClosing = false;
         private DateTime _openedUtc = DateTime.UtcNow;
@@ -6402,8 +6593,8 @@ ${seededPinsNativeCSharp}
                 ? (monitorWidthDip - 48.0)
                 : (monitorWidthDip - _dockSpanDip - _settings.EdgeOffset - 48.0);
 
-            double cardWidth = DockItemIdentity.Clamp(600.0, 420.0, Math.Max(420.0, horizontalAllowance));
-            double cardHeight = DockItemIdentity.Clamp(520.0, 320.0, Math.Max(320.0, verticalAllowance));
+            double cardWidth = DockItemIdentity.Clamp(640.0, 440.0, Math.Max(440.0, horizontalAllowance));
+            double cardHeight = DockItemIdentity.Clamp(540.0, 340.0, Math.Max(340.0, verticalAllowance));
 
             Title = "MacDock Startmenu";
             WindowStyle = WindowStyle.None;
@@ -6412,39 +6603,69 @@ ${seededPinsNativeCSharp}
             Topmost = true;
             ShowInTaskbar = false;
             ResizeMode = ResizeMode.NoResize;
-            Width = cardWidth + 28.0;
-            Height = cardHeight + 28.0;
+            Width = cardWidth + 32.0;
+            Height = cardHeight + 32.0;
 
             Color accentRgb = ResolveAccentRgb(dark);
             Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 248, 255) : Color.FromRgb(15, 23, 42));
-            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(154, 166, 188) : Color.FromRgb(100, 116, 139));
-            Brush hairline = new SolidColorBrush(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(26, 15, 23, 42));
-            Brush inputBg = new SolidColorBrush(dark ? Color.FromArgb(40, 255, 255, 255) : Color.FromArgb(22, 15, 23, 42));
-            Brush inputBorder = new SolidColorBrush(dark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(34, 15, 23, 42));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(158, 174, 198) : Color.FromRgb(92, 108, 132));
+            Brush hairline = new SolidColorBrush(dark ? Color.FromArgb(34, 255, 255, 255) : Color.FromArgb(26, 15, 23, 42));
+            Brush inputBgIdle = new SolidColorBrush(dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(140, 255, 255, 255));
+            Brush inputBgFocus = new SolidColorBrush(dark ? Color.FromArgb(52, 255, 255, 255) : Color.FromArgb(204, 255, 255, 255));
+            Brush inputBorderIdle = new SolidColorBrush(dark ? Color.FromArgb(56, 255, 255, 255) : Color.FromArgb(46, 15, 23, 42));
+            Brush inputBorderFocus = new SolidColorBrush(dark ? Color.FromArgb(230, 56, 189, 248) : Color.FromArgb(220, 2, 132, 199));
 
-            byte bgAlpha = isLiquid ? (byte)(dark ? 214 : 226) : (byte)(dark ? 236 : 244);
-            Color baseBg = dark ? Color.FromRgb(20, 25, 36) : Color.FromRgb(248, 250, 253);
-            Color borderRgb = dark ? Color.FromArgb(isLiquid ? (byte)85 : (byte)54, 255, 255, 255) : Color.FromArgb(65, 15, 23, 42);
+            LinearGradientBrush glassBg = new LinearGradientBrush();
+            glassBg.StartPoint = new Point(0, 0);
+            glassBg.EndPoint = new Point(1, 1);
+            if (dark)
+            {
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)218 : (byte)238, 18, 28, 46), 0.0));
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)210 : (byte)236, 14, 22, 38), 0.55));
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)222 : (byte)242, 20, 30, 50), 1.0));
+            }
+            else
+            {
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)228 : (byte)244, 246, 250, 255), 0.0));
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)220 : (byte)240, 236, 244, 255), 0.55));
+                glassBg.GradientStops.Add(new GradientStop(Color.FromArgb(isLiquid ? (byte)230 : (byte)246, 244, 248, 255), 1.0));
+            }
+
+            LinearGradientBrush rimBrush = new LinearGradientBrush();
+            rimBrush.StartPoint = new Point(0, 0);
+            rimBrush.EndPoint = new Point(1, 1);
+            if (dark)
+            {
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(148, 255, 255, 255), 0.0));
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(128, 125, 211, 252), 0.46));
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(116, 192, 132, 252), 1.0));
+            }
+            else
+            {
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(235, 255, 255, 255), 0.0));
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(150, 56, 189, 248), 0.52));
+                rimBrush.GradientStops.Add(new GradientStop(Color.FromArgb(120, 148, 163, 184), 1.0));
+            }
 
             Grid outerRoot = new Grid();
-            outerRoot.Margin = new Thickness(14);
+            outerRoot.Margin = new Thickness(16);
 
             _shellCard = new Border();
             _shellCard.Width = cardWidth;
             _shellCard.Height = cardHeight;
-            _shellCard.CornerRadius = new CornerRadius(20);
-            _shellCard.Background = new SolidColorBrush(Color.FromArgb(bgAlpha, baseBg.R, baseBg.G, baseBg.B));
-            _shellCard.BorderBrush = new SolidColorBrush(borderRgb);
-            _shellCard.BorderThickness = new Thickness(1);
+            _shellCard.CornerRadius = new CornerRadius(24);
+            _shellCard.Background = glassBg;
+            _shellCard.BorderBrush = rimBrush;
+            _shellCard.BorderThickness = new Thickness(1.2);
             _shellCard.SnapsToDevicePixels = true;
             _shellCard.RenderTransform = _openSlideTransform;
             _shellCard.Opacity = 0.0;
             _shellCard.Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
-                BlurRadius = 26,
-                ShadowDepth = 8,
-                Opacity = dark ? 0.56 : 0.24
+                BlurRadius = 30,
+                ShadowDepth = 10,
+                Opacity = dark ? 0.62 : 0.26
             };
 
             Grid layout = new Grid();
@@ -6452,49 +6673,86 @@ ${seededPinsNativeCSharp}
             layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-            // --- Header: Zoekbalk + Snelle/Alle apps tabs + Verversen ---
-            StackPanel headerStack = new StackPanel();
-            headerStack.Margin = new Thickness(18, 16, 18, 10);
+            // Top Fresnel specular light beam
+            Border topSpecular = new Border();
+            topSpecular.Height = 1.2;
+            topSpecular.Margin = new Thickness(26, 0, 26, 0);
+            topSpecular.VerticalAlignment = VerticalAlignment.Top;
+            topSpecular.IsHitTestVisible = false;
+            LinearGradientBrush specBrush = new LinearGradientBrush();
+            specBrush.StartPoint = new Point(0, 0);
+            specBrush.EndPoint = new Point(1, 0);
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 0.0));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)155 : (byte)245, 255, 255, 255), 0.30));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(dark ? (byte)125 : (byte)195, 125, 211, 252), 0.72));
+            specBrush.GradientStops.Add(new GradientStop(Color.FromArgb(0, 255, 255, 255), 1.0));
+            topSpecular.Background = specBrush;
+            Grid.SetRowSpan(topSpecular, 3);
+            layout.Children.Add(topSpecular);
 
-            Border searchBar = new Border();
-            searchBar.CornerRadius = new CornerRadius(11);
-            searchBar.Background = inputBg;
-            searchBar.BorderBrush = inputBorder;
-            searchBar.BorderThickness = new Thickness(1);
-            searchBar.Padding = new Thickness(11, 7, 10, 7);
+            // --- Header: Zoekbalk (volledige I-beam cursor + focus ring) + Segmented Filter ---
+            StackPanel headerStack = new StackPanel();
+            headerStack.Margin = new Thickness(20, 18, 20, 10);
+
+            _searchBarBorder = new Border();
+            _searchBarBorder.CornerRadius = new CornerRadius(14);
+            _searchBarBorder.Background = inputBgIdle;
+            _searchBarBorder.BorderBrush = inputBorderIdle;
+            _searchBarBorder.BorderThickness = new Thickness(1.2);
+            _searchBarBorder.Padding = new Thickness(13, 9, 11, 9);
+            _searchBarBorder.Cursor = Cursors.IBeam;
 
             Grid searchGrid = new Grid();
+            searchGrid.Cursor = Cursors.IBeam;
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             searchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            System.Windows.Shapes.Path searchIcon = CreateGlyph(SearchGlyphData, 15, fgMuted);
-            searchIcon.Margin = new Thickness(0, 0, 9, 0);
+            System.Windows.Shapes.Path searchIcon = CreateGlyph(
+                SearchGlyphData,
+                16,
+                new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199)));
+            searchIcon.Margin = new Thickness(0, 0, 10, 0);
+            searchIcon.IsHitTestVisible = false;
             searchGrid.Children.Add(searchIcon);
 
             Grid inputSlot = new Grid();
             inputSlot.VerticalAlignment = VerticalAlignment.Center;
+            inputSlot.Cursor = Cursors.IBeam;
 
             _searchPlaceholder = new TextBlock();
             _searchPlaceholder.Text = "Zoek apps en programma's...";
-            _searchPlaceholder.FontSize = 13.5;
+            _searchPlaceholder.FontSize = 14;
             _searchPlaceholder.Foreground = fgMuted;
             _searchPlaceholder.IsHitTestVisible = false;
             _searchPlaceholder.VerticalAlignment = VerticalAlignment.Center;
             inputSlot.Children.Add(_searchPlaceholder);
 
             _searchBox = new TextBox();
-            _searchBox.FontSize = 13.5;
+            _searchBox.FontSize = 14;
             _searchBox.Foreground = fgPrimary;
-            _searchBox.CaretBrush = new SolidColorBrush(accentRgb);
+            _searchBox.CaretBrush = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199));
+            _searchBox.SelectionBrush = new SolidColorBrush(Color.FromArgb(120, 56, 189, 248));
             _searchBox.Background = Brushes.Transparent;
             _searchBox.BorderThickness = new Thickness(0);
+            _searchBox.Cursor = Cursors.IBeam;
             _searchBox.VerticalContentAlignment = VerticalAlignment.Center;
+            _searchBox.GotKeyboardFocus += delegate
+            {
+                _searchBarBorder.BorderBrush = inputBorderFocus;
+                _searchBarBorder.Background = inputBgFocus;
+            };
+            _searchBox.LostKeyboardFocus += delegate
+            {
+                _searchBarBorder.BorderBrush = inputBorderIdle;
+                _searchBarBorder.Background = inputBgIdle;
+            };
             _searchBox.TextChanged += delegate
             {
                 bool hasText = !string.IsNullOrEmpty(_searchBox.Text);
                 _searchPlaceholder.Visibility = hasText ? Visibility.Collapsed : Visibility.Visible;
                 _clearSearchBtn.Visibility = hasText ? Visibility.Visible : Visibility.Collapsed;
+                _selectedIndex = 0;
                 RenderAppGrid();
             };
             inputSlot.Children.Add(_searchBox);
@@ -6506,29 +6764,38 @@ ${seededPinsNativeCSharp}
             _clearSearchBtn.Width = 22;
             _clearSearchBtn.Height = 22;
             _clearSearchBtn.CornerRadius = new CornerRadius(11);
-            _clearSearchBtn.Background = Brushes.Transparent;
+            _clearSearchBtn.Background = new SolidColorBrush(dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(24, 15, 23, 42));
             _clearSearchBtn.Cursor = Cursors.Hand;
             _clearSearchBtn.Visibility = Visibility.Collapsed;
             _clearSearchBtn.ToolTip = "Zoekopdracht wissen";
             TextBlock clearTxt = new TextBlock();
-            clearTxt.Text = "x";
-            clearTxt.FontSize = 12;
+            clearTxt.Text = "×";
+            clearTxt.FontSize = 14;
             clearTxt.FontWeight = FontWeights.SemiBold;
-            clearTxt.Foreground = fgMuted;
+            clearTxt.Foreground = fgPrimary;
             clearTxt.HorizontalAlignment = HorizontalAlignment.Center;
             clearTxt.VerticalAlignment = VerticalAlignment.Center;
+            clearTxt.Margin = new Thickness(0, -1, 0, 0);
             _clearSearchBtn.Child = clearTxt;
             _clearSearchBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
                 _searchBox.Text = string.Empty;
                 _searchBox.Focus();
+                Keyboard.Focus(_searchBox);
             };
             Grid.SetColumn(_clearSearchBtn, 2);
             searchGrid.Children.Add(_clearSearchBtn);
 
-            searchBar.Child = searchGrid;
-            headerStack.Children.Add(searchBar);
+            _searchBarBorder.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+            {
+                if (_clearSearchBtn.IsMouseOver) return;
+                _searchBox.Focus();
+                Keyboard.Focus(_searchBox);
+            };
+
+            _searchBarBorder.Child = searchGrid;
+            headerStack.Children.Add(_searchBarBorder);
 
             // Filter tabs + refresh row
             Grid subHeader = new Grid();
@@ -6559,11 +6826,11 @@ ${seededPinsNativeCSharp}
             Grid.SetRow(headerStack, 0);
             layout.Children.Add(headerStack);
 
-            // --- Scrollable App Grid ---
+            // --- Scrollable Launchpad App Grid ---
             _gridScroller = new ScrollViewer();
             _gridScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
             _gridScroller.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            _gridScroller.Padding = new Thickness(14, 2, 10, 10);
+            _gridScroller.Padding = new Thickness(16, 4, 12, 12);
             Style thinScroll = NativeSettingsWindow.CreateTahoeScrollBarStyle(dark);
             if (thinScroll != null)
             {
@@ -6579,7 +6846,9 @@ ${seededPinsNativeCSharp}
             Border footerBorder = new Border();
             footerBorder.BorderBrush = hairline;
             footerBorder.BorderThickness = new Thickness(0, 1, 0, 0);
-            footerBorder.Padding = new Thickness(18, 10, 16, 11);
+            footerBorder.Background = new SolidColorBrush(dark ? Color.FromArgb(26, 0, 0, 0) : Color.FromArgb(22, 15, 23, 42));
+            footerBorder.CornerRadius = new CornerRadius(0, 0, 23, 23);
+            footerBorder.Padding = new Thickness(20, 10, 18, 11);
 
             Grid footerGrid = new Grid();
             footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -6596,7 +6865,9 @@ ${seededPinsNativeCSharp}
             avatar.Width = 26;
             avatar.Height = 26;
             avatar.CornerRadius = new CornerRadius(13);
-            avatar.Background = new SolidColorBrush(Color.FromArgb(dark ? (byte)64 : (byte)42, accentRgb.R, accentRgb.G, accentRgb.B));
+            avatar.Background = new SolidColorBrush(Color.FromArgb(dark ? (byte)78 : (byte)48, accentRgb.R, accentRgb.G, accentRgb.B));
+            avatar.BorderBrush = new SolidColorBrush(Color.FromArgb(90, 255, 255, 255));
+            avatar.BorderThickness = new Thickness(1);
             avatar.Margin = new Thickness(0, 0, 9, 0);
             TextBlock avatarText = new TextBlock();
             avatarText.Text = initials;
@@ -6688,6 +6959,19 @@ ${seededPinsNativeCSharp}
                 {
                     Activate();
                     _searchBox.Focus();
+                    Keyboard.Focus(_searchBox);
+                }), DispatcherPriority.Input);
+            };
+
+            Activated += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!_isClosing)
+                    {
+                        _searchBox.Focus();
+                        Keyboard.Focus(_searchBox);
+                    }
                 }), DispatcherPriority.Input);
             };
 
@@ -6733,7 +7017,7 @@ ${seededPinsNativeCSharp}
                 _settings.EdgeOffset,
                 _settings.HideWindowsTaskbar,
                 topBarDip,
-                14.0);
+                16.0);
         }
 
         private void PlayOpenAnimation()
@@ -6776,21 +7060,77 @@ ${seededPinsNativeCSharp}
             if (e.Key == Key.Enter && _visibleApps.Count > 0)
             {
                 e.Handled = true;
-                LaunchApp(_visibleApps[0]);
+                int launchIdx = (_selectedIndex >= 0 && _selectedIndex < _visibleApps.Count) ? _selectedIndex : 0;
+                LaunchApp(_visibleApps[launchIdx]);
                 return;
             }
             if (e.Key == Key.Tab)
             {
                 e.Handled = true;
-                int nextIdx = ((int)_activeCategory + 1) % 3;
+                int nextIdx = ((int)_activeCategory + 1) % 4;
                 SelectCategory((StartMenuCategory)nextIdx);
                 return;
             }
             if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
             {
-                if (e.Key == Key.D1) { e.Handled = true; SelectCategory(StartMenuCategory.Favorites); return; }
-                if (e.Key == Key.D2) { e.Handled = true; SelectCategory(StartMenuCategory.Installed); return; }
-                if (e.Key == Key.D3) { e.Handled = true; SelectCategory(StartMenuCategory.System); return; }
+                if (e.Key == Key.D1) { e.Handled = true; SelectCategory(StartMenuCategory.All); return; }
+                if (e.Key == Key.D2) { e.Handled = true; SelectCategory(StartMenuCategory.Favorites); return; }
+                if (e.Key == Key.D3) { e.Handled = true; SelectCategory(StartMenuCategory.Installed); return; }
+                if (e.Key == Key.D4) { e.Handled = true; SelectCategory(StartMenuCategory.System); return; }
+            }
+            if (_visibleApps.Count > 0)
+            {
+                bool queryEmpty = string.IsNullOrEmpty(_searchBox.Text);
+                if (e.Key == Key.Down)
+                {
+                    e.Handled = true;
+                    _selectedIndex = Math.Min(_visibleApps.Count - 1, _selectedIndex + 5);
+                    UpdateSelectedTileVisuals();
+                    return;
+                }
+                if (e.Key == Key.Up)
+                {
+                    e.Handled = true;
+                    _selectedIndex = Math.Max(0, _selectedIndex - 5);
+                    UpdateSelectedTileVisuals();
+                    return;
+                }
+                if (queryEmpty && e.Key == Key.Right)
+                {
+                    e.Handled = true;
+                    _selectedIndex = Math.Min(_visibleApps.Count - 1, _selectedIndex + 1);
+                    UpdateSelectedTileVisuals();
+                    return;
+                }
+                if (queryEmpty && e.Key == Key.Left)
+                {
+                    e.Handled = true;
+                    _selectedIndex = Math.Max(0, _selectedIndex - 1);
+                    UpdateSelectedTileVisuals();
+                    return;
+                }
+            }
+        }
+
+        private void UpdateSelectedTileVisuals()
+        {
+            bool dark = _settings.DarkMode;
+            Brush selBg = new SolidColorBrush(dark ? Color.FromArgb(44, 56, 189, 248) : Color.FromArgb(34, 2, 132, 199));
+            Brush selBorder = new SolidColorBrush(dark ? Color.FromArgb(145, 125, 211, 252) : Color.FromArgb(145, 2, 132, 199));
+            for (int i = 0; i < _tileBorders.Count; i++)
+            {
+                Border b = _tileBorders[i];
+                if (i == _selectedIndex)
+                {
+                    b.Background = selBg;
+                    b.BorderBrush = selBorder;
+                    b.BringIntoView();
+                }
+                else
+                {
+                    b.Background = Brushes.Transparent;
+                    b.BorderBrush = Brushes.Transparent;
+                }
             }
         }
 
@@ -6798,6 +7138,7 @@ ${seededPinsNativeCSharp}
         {
             if (_activeCategory == category) return;
             _activeCategory = category;
+            _selectedIndex = 0;
             if (_onCategoryChanged != null)
             {
                 _onCategoryChanged(_activeCategory);
@@ -6840,22 +7181,33 @@ ${seededPinsNativeCSharp}
             _tabsHost.Children.Clear();
             bool dark = _settings.DarkMode;
             Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 248, 255) : Color.FromRgb(15, 23, 42));
-            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(154, 166, 188) : Color.FromRgb(100, 116, 139));
-            Brush trackBg = new SolidColorBrush(dark ? Color.FromArgb(32, 255, 255, 255) : Color.FromArgb(20, 15, 23, 42));
-            Brush activeBg = new SolidColorBrush(dark ? Color.FromArgb(62, 255, 255, 255) : Color.FromRgb(255, 255, 255));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(158, 174, 198) : Color.FromRgb(92, 108, 132));
+            Brush trackBg = new SolidColorBrush(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(20, 15, 23, 42));
+            Brush activeBg = new SolidColorBrush(dark ? Color.FromArgb(68, 255, 255, 255) : Color.FromRgb(255, 255, 255));
 
             Border segmented = new Border();
-            segmented.CornerRadius = new CornerRadius(9);
+            segmented.CornerRadius = new CornerRadius(10);
             segmented.Background = trackBg;
+            segmented.BorderBrush = new SolidColorBrush(dark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(22, 15, 23, 42));
+            segmented.BorderThickness = new Thickness(1);
             segmented.Padding = new Thickness(2);
 
             StackPanel row = new StackPanel();
             row.Orientation = Orientation.Horizontal;
 
             row.Children.Add(CreateTabButton(
+                "Alles",
+                _activeCategory == StartMenuCategory.All,
+                "Favorieten bovenaan met direct alle apps eronder (Ctrl+1)",
+                activeBg,
+                fgPrimary,
+                fgMuted,
+                delegate { SelectCategory(StartMenuCategory.All); }));
+
+            row.Children.Add(CreateTabButton(
                 "Favorieten",
                 _activeCategory == StartMenuCategory.Favorites,
-                "Favoriete en vastgezette apps (Ctrl+1)",
+                "Alleen favoriete en vastgezette apps (Ctrl+2)",
                 activeBg,
                 fgPrimary,
                 fgMuted,
@@ -6864,7 +7216,7 @@ ${seededPinsNativeCSharp}
             row.Children.Add(CreateTabButton(
                 "Geïnstalleerd",
                 _activeCategory == StartMenuCategory.Installed,
-                "Alle geïnstalleerde apps op deze pc (Ctrl+2)",
+                "Geïnstalleerde apps op deze pc (Ctrl+3)",
                 activeBg,
                 fgPrimary,
                 fgMuted,
@@ -6873,7 +7225,7 @@ ${seededPinsNativeCSharp}
             row.Children.Add(CreateTabButton(
                 "Systeem",
                 _activeCategory == StartMenuCategory.System,
-                "Windows systeemhulpmiddelen (Ctrl+3)",
+                "Windows systeemhulpmiddelen (Ctrl+4)",
                 activeBg,
                 fgPrimary,
                 fgMuted,
@@ -6893,8 +7245,8 @@ ${seededPinsNativeCSharp}
             Action onClick)
         {
             Border btn = new Border();
-            btn.CornerRadius = new CornerRadius(7);
-            btn.Padding = new Thickness(12, 4, 12, 4);
+            btn.CornerRadius = new CornerRadius(7.5);
+            btn.Padding = new Thickness(12, 4.5, 12, 4.5);
             btn.Background = active ? activeBg : Brushes.Transparent;
             btn.Cursor = Cursors.Hand;
             btn.ToolTip = tooltip;
@@ -6914,15 +7266,58 @@ ${seededPinsNativeCSharp}
             return btn;
         }
 
+        private List<AppCandidate> BuildFavoritesList(HashSet<string> favoriteKeys)
+        {
+            List<AppCandidate> favs = new List<AppCandidate>();
+            HashSet<string> added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (AppCandidate app in _allApps)
+            {
+                if (favoriteKeys.Contains(app.CanonicalKey) && added.Add(app.CanonicalKey))
+                {
+                    favs.Add(app);
+                }
+            }
+            foreach (DockItem pin in _settings.PinnedItems)
+            {
+                string key = DockItemIdentity.ComputeCanonicalKey(pin.TargetPath, pin.Arguments);
+                if (!added.Add(key)) continue;
+                favs.Add(new AppCandidate(
+                    pin.DisplayName,
+                    pin.TargetPath,
+                    pin.SourcePath ?? pin.TargetPath,
+                    pin.Arguments,
+                    pin.WorkingDirectory,
+                    pin.Kind,
+                    "Vastgezet",
+                    key,
+                    true));
+            }
+            return favs;
+        }
+
+        private TextBlock CreateSectionHeading(string text, Brush fgMuted, bool topSpacing)
+        {
+            TextBlock heading = new TextBlock();
+            heading.Text = text;
+            heading.FontSize = 10.5;
+            heading.FontWeight = FontWeights.SemiBold;
+            heading.Foreground = fgMuted;
+            heading.Margin = new Thickness(6, topSpacing ? 10 : 2, 6, 6);
+            return heading;
+        }
+
         private void RenderAppGrid()
         {
             _contentHost.Children.Clear();
             _visibleApps = new List<AppCandidate>();
+            _tileBorders = new List<Border>();
 
             bool dark = _settings.DarkMode;
             Brush fgPrimary = new SolidColorBrush(dark ? Color.FromRgb(245, 248, 255) : Color.FromRgb(15, 23, 42));
-            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(154, 166, 188) : Color.FromRgb(100, 116, 139));
-            Brush hoverBg = new SolidColorBrush(dark ? Color.FromArgb(36, 255, 255, 255) : Color.FromArgb(22, 15, 23, 42));
+            Brush fgMuted = new SolidColorBrush(dark ? Color.FromRgb(158, 174, 198) : Color.FromRgb(92, 108, 132));
+            Brush hoverBg = new SolidColorBrush(dark ? Color.FromArgb(40, 255, 255, 255) : Color.FromArgb(26, 15, 23, 42));
+            Brush hoverBorder = new SolidColorBrush(dark ? Color.FromArgb(62, 255, 255, 255) : Color.FromArgb(44, 15, 23, 42));
+            Brush dividerBrush = new SolidColorBrush(dark ? Color.FromArgb(30, 255, 255, 255) : Color.FromArgb(24, 15, 23, 42));
 
             string query = (_searchBox.Text ?? string.Empty).Trim();
             bool searching = query.Length > 0;
@@ -6935,6 +7330,9 @@ ${seededPinsNativeCSharp}
                 }
             }
 
+            List<AppCandidate> favSection = new List<AppCandidate>();
+            List<AppCandidate> mainSection = new List<AppCandidate>();
+
             if (searching)
             {
                 HashSet<string> added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -6942,17 +7340,17 @@ ${seededPinsNativeCSharp}
                 {
                     if (app.DisplayName.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 && added.Add(app.CanonicalKey))
                     {
-                        _visibleApps.Add(app);
-                        if (_visibleApps.Count >= 60) break;
+                        mainSection.Add(app);
+                        if (mainSection.Count >= 75) break;
                     }
                 }
                 foreach (DockItem pin in _settings.PinnedItems)
                 {
-                    if (_visibleApps.Count >= 60) break;
+                    if (mainSection.Count >= 75) break;
                     string key = DockItemIdentity.ComputeCanonicalKey(pin.TargetPath, pin.Arguments);
                     if (pin.DisplayName.IndexOf(query, StringComparison.OrdinalIgnoreCase) >= 0 && added.Add(key))
                     {
-                        _visibleApps.Add(new AppCandidate(
+                        mainSection.Add(new AppCandidate(
                             pin.DisplayName,
                             pin.TargetPath,
                             pin.SourcePath ?? pin.TargetPath,
@@ -6965,31 +7363,22 @@ ${seededPinsNativeCSharp}
                     }
                 }
             }
-            else if (_activeCategory == StartMenuCategory.Favorites)
+            else if (_activeCategory == StartMenuCategory.All)
             {
-                HashSet<string> added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                favSection = BuildFavoritesList(favoriteKeys);
+                HashSet<string> favSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (AppCandidate f in favSection) favSet.Add(f.CanonicalKey);
                 foreach (AppCandidate app in _allApps)
                 {
-                    if (favoriteKeys.Contains(app.CanonicalKey) && added.Add(app.CanonicalKey))
+                    if (!favSet.Contains(app.CanonicalKey))
                     {
-                        _visibleApps.Add(app);
+                        mainSection.Add(app);
                     }
                 }
-                foreach (DockItem pin in _settings.PinnedItems)
-                {
-                    string key = DockItemIdentity.ComputeCanonicalKey(pin.TargetPath, pin.Arguments);
-                    if (!added.Add(key)) continue;
-                    _visibleApps.Add(new AppCandidate(
-                        pin.DisplayName,
-                        pin.TargetPath,
-                        pin.SourcePath ?? pin.TargetPath,
-                        pin.Arguments,
-                        pin.WorkingDirectory,
-                        pin.Kind,
-                        "Vastgezet",
-                        key,
-                        true));
-                }
+            }
+            else if (_activeCategory == StartMenuCategory.Favorites)
+            {
+                mainSection = BuildFavoritesList(favoriteKeys);
             }
             else if (_activeCategory == StartMenuCategory.Installed)
             {
@@ -6997,7 +7386,7 @@ ${seededPinsNativeCSharp}
                 {
                     if (!InstalledAppScanner.IsSystemApp(app))
                     {
-                        _visibleApps.Add(app);
+                        mainSection.Add(app);
                     }
                 }
             }
@@ -7007,17 +7396,24 @@ ${seededPinsNativeCSharp}
                 {
                     if (InstalledAppScanner.IsSystemApp(app))
                     {
-                        _visibleApps.Add(app);
+                        mainSection.Add(app);
                     }
                 }
             }
 
+            foreach (AppCandidate c in favSection) _visibleApps.Add(c);
+            foreach (AppCandidate c in mainSection) _visibleApps.Add(c);
+
+            if (_selectedIndex >= _visibleApps.Count) _selectedIndex = 0;
+
             string userName = Environment.UserName ?? "Gebruiker";
             string categoryWord = searching
                 ? (_visibleApps.Count == 1 ? "resultaat" : "resultaten")
-                : (_activeCategory == StartMenuCategory.Favorites
-                    ? "favorieten"
-                    : (_activeCategory == StartMenuCategory.Installed ? "geïnstalleerd" : "systeem"));
+                : (_activeCategory == StartMenuCategory.All
+                    ? "apps"
+                    : (_activeCategory == StartMenuCategory.Favorites
+                        ? "favorieten"
+                        : (_activeCategory == StartMenuCategory.Installed ? "geïnstalleerd" : "systeem")));
             _footerCountText.Text = userName + "  ·  " + _visibleApps.Count + " " + categoryWord;
 
             if (_visibleApps.Count == 0)
@@ -7033,7 +7429,7 @@ ${seededPinsNativeCSharp}
                 }
                 else if (_activeCategory == StartMenuCategory.Favorites)
                 {
-                    msg.Text = "Nog geen favorieten. Rechtsklik op een app bij Geïnstalleerd of Systeem om op te slaan.";
+                    msg.Text = "Nog geen favorieten. Klik op de ster op een app-tegel om als favoriet op te slaan.";
                 }
                 else if (_activeCategory == StartMenuCategory.Installed)
                 {
@@ -7041,7 +7437,7 @@ ${seededPinsNativeCSharp}
                 }
                 else
                 {
-                    msg.Text = "Geen Windows systeemhulpmiddelen gevonden.";
+                    msg.Text = "Geen apps gevonden.";
                 }
                 msg.FontSize = 13;
                 msg.Foreground = fgMuted;
@@ -7063,9 +7459,9 @@ ${seededPinsNativeCSharp}
                 }
                 else if (_activeCategory == StartMenuCategory.Favorites)
                 {
-                    Border browseBtn = CreateSubtleFooterButton("Bekijk Geïnstalleerd", dark, fgPrimary, fgPrimary, delegate
+                    Border browseBtn = CreateSubtleFooterButton("Bekijk Alles", dark, fgPrimary, fgPrimary, delegate
                     {
-                        SelectCategory(StartMenuCategory.Installed);
+                        SelectCategory(StartMenuCategory.All);
                     });
                     browseBtn.Margin = new Thickness(0, 12, 0, 0);
                     browseBtn.HorizontalAlignment = HorizontalAlignment.Center;
@@ -7076,27 +7472,86 @@ ${seededPinsNativeCSharp}
                 return;
             }
 
-            UniformGrid grid = new UniformGrid();
-            grid.Columns = 5;
-            grid.HorizontalAlignment = HorizontalAlignment.Stretch;
+            int tileOrdinal = 0;
 
-            foreach (AppCandidate candidate in _visibleApps)
+            if (!searching && _activeCategory == StartMenuCategory.All && favSection.Count > 0)
             {
-                AppCandidate captured = candidate;
-                bool isStarred = favoriteKeys.Contains(captured.CanonicalKey);
-                grid.Children.Add(CreateAppTile(captured, isStarred, fgPrimary, hoverBg));
+                _contentHost.Children.Add(CreateSectionHeading("FAVORIETEN (" + favSection.Count + ")", fgMuted, false));
+                UniformGrid favGrid = new UniformGrid();
+                favGrid.Columns = 5;
+                favGrid.HorizontalAlignment = HorizontalAlignment.Stretch;
+                foreach (AppCandidate candidate in favSection)
+                {
+                    AppCandidate captured = candidate;
+                    bool isStarred = favoriteKeys.Contains(captured.CanonicalKey);
+                    Border tile = CreateAppTile(captured, tileOrdinal, isStarred, fgPrimary, hoverBg, hoverBorder);
+                    _tileBorders.Add(tile);
+                    favGrid.Children.Add(tile);
+                    tileOrdinal++;
+                }
+                _contentHost.Children.Add(favGrid);
+
+                if (mainSection.Count > 0)
+                {
+                    Border sep = new Border();
+                    sep.Height = 1;
+                    sep.Background = dividerBrush;
+                    sep.Margin = new Thickness(6, 10, 6, 4);
+                    _contentHost.Children.Add(sep);
+                    _contentHost.Children.Add(CreateSectionHeading("ALLE APPS (" + mainSection.Count + ")", fgMuted, false));
+                }
+            }
+            else if (searching)
+            {
+                _contentHost.Children.Add(CreateSectionHeading("ZOEKRESULTATEN (" + mainSection.Count + ")", fgMuted, false));
+            }
+            else if (_activeCategory == StartMenuCategory.All && mainSection.Count > 0)
+            {
+                _contentHost.Children.Add(CreateSectionHeading("ALLE APPS (" + mainSection.Count + ")", fgMuted, false));
             }
 
-            _contentHost.Children.Add(grid);
+            if (mainSection.Count > 0)
+            {
+                UniformGrid grid = new UniformGrid();
+                grid.Columns = 5;
+                grid.HorizontalAlignment = HorizontalAlignment.Stretch;
+
+                foreach (AppCandidate candidate in mainSection)
+                {
+                    AppCandidate captured = candidate;
+                    bool isStarred = favoriteKeys.Contains(captured.CanonicalKey);
+                    Border tile = CreateAppTile(captured, tileOrdinal, isStarred, fgPrimary, hoverBg, hoverBorder);
+                    _tileBorders.Add(tile);
+                    grid.Children.Add(tile);
+                    tileOrdinal++;
+                }
+
+                _contentHost.Children.Add(grid);
+            }
+
+            if (_tileBorders.Count > 0)
+            {
+                UpdateSelectedTileVisuals();
+            }
         }
 
-        private Border CreateAppTile(AppCandidate app, bool isStarred, Brush fgPrimary, Brush hoverBg)
+        private Border CreateAppTile(
+            AppCandidate app,
+            int tileIndex,
+            bool isStarred,
+            Brush fgPrimary,
+            Brush hoverBg,
+            Brush hoverBorder)
         {
+            bool dark = _settings.DarkMode;
+
             Border tile = new Border();
-            tile.CornerRadius = new CornerRadius(12);
+            tile.CornerRadius = new CornerRadius(14);
             tile.Padding = new Thickness(6, 10, 6, 9);
             tile.Margin = new Thickness(3);
             tile.Background = Brushes.Transparent;
+            tile.BorderBrush = Brushes.Transparent;
+            tile.BorderThickness = new Thickness(1);
             tile.Cursor = Cursors.Hand;
             tile.ToolTip = app.DisplayName;
 
@@ -7115,8 +7570,8 @@ ${seededPinsNativeCSharp}
             {
                 Image img = new Image();
                 img.Source = iconSrc;
-                img.Width = 38;
-                img.Height = 38;
+                img.Width = 44;
+                img.Height = 44;
                 img.HorizontalAlignment = HorizontalAlignment.Center;
                 RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
                 stack.Children.Add(img);
@@ -7124,14 +7579,18 @@ ${seededPinsNativeCSharp}
             else
             {
                 Border fallback = new Border();
-                fallback.Width = 38;
-                fallback.Height = 38;
-                fallback.CornerRadius = new CornerRadius(10);
-                fallback.Background = new SolidColorBrush(Color.FromRgb(51, 65, 85));
+                fallback.Width = 44;
+                fallback.Height = 44;
+                fallback.CornerRadius = new CornerRadius(12);
+                fallback.Background = new LinearGradientBrush(
+                    Color.FromRgb(56, 189, 248),
+                    Color.FromRgb(37, 99, 235),
+                    new Point(0, 0),
+                    new Point(1, 1));
                 fallback.HorizontalAlignment = HorizontalAlignment.Center;
                 TextBlock letter = new TextBlock();
                 letter.Text = string.IsNullOrEmpty(app.DisplayName) ? "A" : app.DisplayName.Substring(0, 1).ToUpperInvariant();
-                letter.FontSize = 16;
+                letter.FontSize = 18;
                 letter.FontWeight = FontWeights.SemiBold;
                 letter.Foreground = Brushes.White;
                 letter.HorizontalAlignment = HorizontalAlignment.Center;
@@ -7145,30 +7604,103 @@ ${seededPinsNativeCSharp}
             title.FontSize = 11.5;
             title.Foreground = fgPrimary;
             title.TextAlignment = TextAlignment.Center;
+            title.TextWrapping = TextWrapping.Wrap;
             title.TextTrimming = TextTrimming.CharacterEllipsis;
-            title.MaxWidth = 94;
+            title.MaxWidth = 100;
+            title.MaxHeight = 32;
             title.Margin = new Thickness(0, 7, 0, 0);
             stack.Children.Add(title);
 
             tileLayers.Children.Add(stack);
 
-            if (isStarred)
+            // Top-right favorite star toggle button
+            Border starBtn = new Border();
+            starBtn.Width = 20;
+            starBtn.Height = 20;
+            starBtn.CornerRadius = new CornerRadius(10);
+            starBtn.HorizontalAlignment = HorizontalAlignment.Right;
+            starBtn.VerticalAlignment = VerticalAlignment.Top;
+            starBtn.Margin = new Thickness(0, -4, -1, 0);
+            starBtn.Cursor = Cursors.Hand;
+            starBtn.Background = isStarred
+                ? new SolidColorBrush(dark ? Color.FromArgb(42, 251, 191, 36) : Color.FromArgb(34, 245, 158, 11))
+                : new SolidColorBrush(dark ? Color.FromArgb(46, 15, 23, 42) : Color.FromArgb(34, 15, 23, 42));
+            starBtn.ToolTip = isStarred ? "Verwijderen uit Favorieten" : "Toevoegen aan Favorieten";
+            starBtn.Visibility = isStarred ? Visibility.Visible : Visibility.Collapsed;
+            System.Windows.Shapes.Path starGlyph = CreateGlyph(
+                StarGlyphData,
+                11,
+                new SolidColorBrush(isStarred ? Color.FromRgb(251, 191, 36) : (dark ? Color.FromRgb(203, 213, 225) : Color.FromRgb(71, 85, 105))));
+            starBtn.Child = starGlyph;
+            starBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
-                System.Windows.Shapes.Path starBadge = CreateGlyph(
-                    StarGlyphData,
-                    11,
-                    new SolidColorBrush(Color.FromRgb(251, 191, 36)));
-                starBadge.HorizontalAlignment = HorizontalAlignment.Right;
-                starBadge.VerticalAlignment = VerticalAlignment.Top;
-                starBadge.Margin = new Thickness(0, -2, 2, 0);
-                starBadge.IsHitTestVisible = false;
-                tileLayers.Children.Add(starBadge);
+                e.Handled = true;
+                if (_onToggleFavorite != null)
+                {
+                    _onToggleFavorite(app);
+                    RenderAppGrid();
+                }
+            };
+            tileLayers.Children.Add(starBtn);
+
+            // Top-left pin / already-pinned badge on hover
+            Border pinBtn = new Border();
+            pinBtn.Width = 20;
+            pinBtn.Height = 20;
+            pinBtn.CornerRadius = new CornerRadius(10);
+            pinBtn.HorizontalAlignment = HorizontalAlignment.Left;
+            pinBtn.VerticalAlignment = VerticalAlignment.Top;
+            pinBtn.Margin = new Thickness(-1, -4, 0, 0);
+            pinBtn.Cursor = app.AlreadyPinned ? Cursors.Arrow : Cursors.Hand;
+            pinBtn.Background = app.AlreadyPinned
+                ? new SolidColorBrush(Color.FromArgb(190, 16, 185, 129))
+                : new SolidColorBrush(Color.FromArgb(205, 14, 165, 233));
+            pinBtn.ToolTip = app.AlreadyPinned ? "Al vastgezet in Dock" : "Vastzetten in Dock";
+            pinBtn.Visibility = Visibility.Collapsed;
+            TextBlock pinTxt = new TextBlock();
+            pinTxt.Text = app.AlreadyPinned ? "✓" : "+";
+            pinTxt.FontSize = 11.5;
+            pinTxt.FontWeight = FontWeights.Bold;
+            pinTxt.Foreground = Brushes.White;
+            pinTxt.HorizontalAlignment = HorizontalAlignment.Center;
+            pinTxt.VerticalAlignment = VerticalAlignment.Center;
+            pinBtn.Child = pinTxt;
+            if (!app.AlreadyPinned && _onPinCandidate != null)
+            {
+                pinBtn.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    _onPinCandidate(app);
+                    LoadApps(true);
+                };
             }
+            tileLayers.Children.Add(pinBtn);
 
             tile.Child = tileLayers;
 
-            tile.MouseEnter += delegate { tile.Background = hoverBg; };
-            tile.MouseLeave += delegate { tile.Background = Brushes.Transparent; };
+            int capturedIdx = tileIndex;
+            tile.MouseEnter += delegate
+            {
+                _selectedIndex = capturedIdx;
+                tile.Background = hoverBg;
+                tile.BorderBrush = hoverBorder;
+                starBtn.Visibility = Visibility.Visible;
+                pinBtn.Visibility = Visibility.Visible;
+            };
+            tile.MouseLeave += delegate
+            {
+                if (_selectedIndex != capturedIdx)
+                {
+                    tile.Background = Brushes.Transparent;
+                    tile.BorderBrush = Brushes.Transparent;
+                }
+                else
+                {
+                    UpdateSelectedTileVisuals();
+                }
+                starBtn.Visibility = isStarred ? Visibility.Visible : Visibility.Collapsed;
+                pinBtn.Visibility = Visibility.Collapsed;
+            };
             tile.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e)
             {
                 e.Handled = true;
@@ -7826,8 +8358,11 @@ ${seededPinsNativeCSharp}
             searchHeader.Padding = new Thickness(18, 14, 16, 14);
             searchHeader.BorderBrush = hairline;
             searchHeader.BorderThickness = new Thickness(0, 0, 0, 1);
+            searchHeader.Background = Brushes.Transparent;
+            searchHeader.Cursor = Cursors.IBeam;
 
             Grid searchRow = new Grid();
+            searchRow.Cursor = Cursors.IBeam;
             searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             searchRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -7839,12 +8374,14 @@ ${seededPinsNativeCSharp}
             searchIcon.Fill = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199));
             searchIcon.VerticalAlignment = VerticalAlignment.Center;
             searchIcon.Margin = new Thickness(0, 0, 14, 0);
+            searchIcon.IsHitTestVisible = false;
             searchIcon.Data = Geometry.Parse("M9.5,3A6.5,6.5 0 0,1 16,9.5C16,11.11 15.41,12.59 14.44,13.73L14.71,14H15.5L20.5,19L19,20.5L14,15.5V14.71L13.73,14.44C12.59,15.41 11.11,16 9.5,16A6.5,6.5 0 0,1 3,9.5A6.5,6.5 0 0,1 9.5,3M9.5,5C7,5 5,7 5,9.5C5,12 7,14 9.5,14C12,14 14,12 14,9.5C14,7 12,5 9.5,5Z");
             Grid.SetColumn(searchIcon, 0);
             searchRow.Children.Add(searchIcon);
 
             Grid inputOverlay = new Grid();
             inputOverlay.VerticalAlignment = VerticalAlignment.Center;
+            inputOverlay.Cursor = Cursors.IBeam;
 
             _placeholderText = new TextBlock();
             _placeholderText.Text = "Zoek open vensters, apps, berekeningen (bijv. 128 * 4.5) of acties...";
@@ -7858,9 +8395,11 @@ ${seededPinsNativeCSharp}
             _searchBox.FontSize = 17.5;
             _searchBox.FontWeight = FontWeights.Normal;
             _searchBox.Foreground = fgPrimary;
-            _searchBox.CaretBrush = new SolidColorBrush(Color.FromRgb(56, 189, 248));
+            _searchBox.CaretBrush = new SolidColorBrush(dark ? Color.FromRgb(125, 211, 252) : Color.FromRgb(2, 132, 199));
+            _searchBox.SelectionBrush = new SolidColorBrush(Color.FromArgb(120, 56, 189, 248));
             _searchBox.Background = Brushes.Transparent;
             _searchBox.BorderThickness = new Thickness(0);
+            _searchBox.Cursor = Cursors.IBeam;
             _searchBox.VerticalContentAlignment = VerticalAlignment.Center;
             _searchBox.TextChanged += delegate
             {
@@ -7887,6 +8426,12 @@ ${seededPinsNativeCSharp}
             shortcutChip.Child = chipText;
             Grid.SetColumn(shortcutChip, 2);
             searchRow.Children.Add(shortcutChip);
+
+            searchHeader.MouseLeftButtonDown += delegate
+            {
+                _searchBox.Focus();
+                Keyboard.Focus(_searchBox);
+            };
 
             searchHeader.Child = searchRow;
             Grid.SetRow(searchHeader, 0);
@@ -7950,8 +8495,23 @@ ${seededPinsNativeCSharp}
                 RebuildResults();
                 IntPtr hwnd = new WindowInteropHelper(this).Handle;
                 _monitorService.PositionSpotlightOnMonitor(hwnd, _monitor, Width);
-                Activate();
-                _searchBox.Focus();
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    Activate();
+                    _searchBox.Focus();
+                    Keyboard.Focus(_searchBox);
+                }), DispatcherPriority.Input);
+            };
+            Activated += delegate
+            {
+                Dispatcher.BeginInvoke(new Action(delegate
+                {
+                    if (!_closingGracefully)
+                    {
+                        _searchBox.Focus();
+                        Keyboard.Focus(_searchBox);
+                    }
+                }), DispatcherPriority.Input);
             };
         }
 
@@ -10423,10 +10983,10 @@ ${seededPinsNativeCSharp}
             }
 
             MenuItem closeItem = new MenuItem();
-            closeItem.Header = "Venster sluiten";
+            closeItem.Header = "Afsluiten";
             closeItem.Click += delegate
             {
-                _runningService.CloseWindow(capturedWin.Hwnd);
+                _runningService.CloseAppGracefully(capturedWin.ExecutablePath, capturedWin.Hwnd);
                 DispatcherTimer t = new DispatcherTimer();
                 t.Interval = TimeSpan.FromMilliseconds(350);
                 t.Tick += delegate
@@ -10437,6 +10997,29 @@ ${seededPinsNativeCSharp}
                 t.Start();
             };
             menu.Items.Add(closeItem);
+
+            if (!capturedWin.IsUwpFrame &&
+                !RunningApplicationService.IsProtectedSystemProcess(capturedWin.ExecutablePath))
+            {
+                MenuItem forceQuitItem = new MenuItem();
+                forceQuitItem.Header = "Geforceerd afsluiten";
+                forceQuitItem.Foreground = new SolidColorBrush(_settings.DarkMode ? Color.FromRgb(255, 69, 58) : Color.FromRgb(220, 38, 38));
+                forceQuitItem.FontWeight = FontWeights.SemiBold;
+                forceQuitItem.Click += delegate
+                {
+                    _runningService.ForceQuitApp(capturedWin.ExecutablePath, capturedWin.ProcessId);
+                    RefreshRunningIndicators(true);
+                    DispatcherTimer t = new DispatcherTimer();
+                    t.Interval = TimeSpan.FromMilliseconds(350);
+                    t.Tick += delegate
+                    {
+                        t.Stop();
+                        RefreshRunningIndicators(true);
+                    };
+                    t.Start();
+                };
+                menu.Items.Add(forceQuitItem);
+            }
 
             menu.Items.Add(new Separator());
             AppendDockManagementMenuItems(menu);
@@ -10838,6 +11421,10 @@ ${seededPinsNativeCSharp}
             };
 
             container.ContextMenu = BuildItemContextMenu(capturedItem, capturedIndex);
+            container.ContextMenuOpening += delegate
+            {
+                container.ContextMenu = BuildItemContextMenu(capturedItem, capturedIndex);
+            };
             return container;
         }
 
@@ -10917,10 +11504,56 @@ ${seededPinsNativeCSharp}
         {
             ContextMenu menu = NativeSettingsWindow.CreateTahoeContextMenu(_settings.DarkMode);
 
+            bool isAppRunning = _runningPaths.Contains(DockItemIdentity.NormalizePath(item.TargetPath)) ||
+                                _runningService.IsAppRunning(item.TargetPath);
+
             MenuItem openItem = new MenuItem();
-            openItem.Header = "Openen (" + item.DisplayName + ")";
+            openItem.Header = isAppRunning
+                ? ("Naar voren halen (" + item.DisplayName + ")")
+                : ("Openen (" + item.DisplayName + ")");
             openItem.Click += delegate(object s, RoutedEventArgs e) { LaunchOrActivate(item); };
             menu.Items.Add(openItem);
+
+            if (isAppRunning)
+            {
+                MenuItem quitItem = new MenuItem();
+                quitItem.Header = "Afsluiten";
+                quitItem.Click += delegate(object s, RoutedEventArgs e)
+                {
+                    _runningService.CloseAppGracefully(item.TargetPath, IntPtr.Zero);
+                    DispatcherTimer t = new DispatcherTimer();
+                    t.Interval = TimeSpan.FromMilliseconds(350);
+                    t.Tick += delegate
+                    {
+                        t.Stop();
+                        RefreshRunningIndicators(true);
+                    };
+                    t.Start();
+                };
+                menu.Items.Add(quitItem);
+
+                if (!RunningApplicationService.IsProtectedSystemProcess(item.TargetPath))
+                {
+                    MenuItem forceQuitItem = new MenuItem();
+                    forceQuitItem.Header = "Geforceerd afsluiten";
+                    forceQuitItem.Foreground = new SolidColorBrush(_settings.DarkMode ? Color.FromRgb(255, 69, 58) : Color.FromRgb(220, 38, 38));
+                    forceQuitItem.FontWeight = FontWeights.SemiBold;
+                    forceQuitItem.Click += delegate(object s, RoutedEventArgs e)
+                    {
+                        _runningService.ForceQuitApp(item.TargetPath, 0);
+                        RefreshRunningIndicators(true);
+                        DispatcherTimer t = new DispatcherTimer();
+                        t.Interval = TimeSpan.FromMilliseconds(350);
+                        t.Tick += delegate
+                        {
+                            t.Stop();
+                            RefreshRunningIndicators(true);
+                        };
+                        t.Start();
+                    };
+                    menu.Items.Add(forceQuitItem);
+                }
+            }
 
             menu.Items.Add(new Separator());
 
@@ -11950,7 +12583,7 @@ ${seededPinsNativeCSharp}
             _cachedInstalledApps = null;
         }
 
-        private StartMenuCategory _lastStartMenuCategory = StartMenuCategory.Favorites;
+        private StartMenuCategory _lastStartMenuCategory = StartMenuCategory.All;
 
         private void ToggleFavoriteCandidateFromStartMenu(AppCandidate candidate)
         {
@@ -13519,7 +14152,7 @@ public sealed class MonitorService
       summary: 'PerMonitorV2 DPI-manifest voor haarscherpe weergave op gemengde monitoren',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-  <assemblyIdentity version="0.4.0.0" name="MacDock.app" />
+  <assemblyIdentity version="0.5.0.0" name="MacDock.app" />
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v2">
     <security>
       <requestedPrivileges xmlns="urn:schemas-microsoft-com:asm.v3">

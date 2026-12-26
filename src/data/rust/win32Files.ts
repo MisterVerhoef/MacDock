@@ -972,13 +972,13 @@ unsafe fn query_process_name_limited(pid: u32) -> Option<String> {
       path: 'src/win32/system_services.rs',
       language: 'rust',
       summary: 'Openstaande apps (uncloaked), Prullenbak status/legen, batterijstatus, Windows auto-start register, Startmenu app-scanner en bestandsdialoog',
-      content: `use crate::dock_engine::is_system_app_path;
+      content: `use crate::dock_engine::{is_protected_system_process, is_system_app_path};
 use crate::win32::shell_launch::{expand_env_vars, to_wide};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use windows::core::{w, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM};
+use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{
@@ -986,8 +986,8 @@ use windows::Win32::System::Registry::{
     KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NODEREFERENCELINKS, OFN_PATHMUSTEXIST, OPENFILENAMEW,
@@ -996,13 +996,15 @@ use windows::Win32::UI::Shell::{
     SHEmptyRecycleBinW, SHQueryRecycleBinW, SHQUERYRBINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetWindowLongW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetForegroundWindow, ShowWindow, GWL_EXSTYLE, SW_RESTORE,
+    WM_CLOSE, WS_EX_TOOLWINDOW,
 };
 
 #[derive(Debug, Clone)]
 pub struct RunningWindowInfo {
     pub hwnd: HWND,
+    pub pid: u32,
     pub title: String,
     pub exe_path: String,
     pub process_stem: String,
@@ -1198,6 +1200,7 @@ unsafe extern "system" fn enum_running_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let list = &mut *(lparam.0 as *mut Vec<RunningWindowInfo>);
     list.push(RunningWindowInfo {
         hwnd,
+        pid,
         title,
         exe_path,
         process_stem: stem,
@@ -1212,6 +1215,107 @@ pub fn focus_window(hwnd: HWND) {
         }
         let _ = SetForegroundWindow(hwnd);
     }
+}
+
+fn normalized_app_stem(path_or_stem: &str) -> String {
+    let trimmed = path_or_stem.trim().trim_matches('"');
+    let file_part = trimmed
+        .rsplit(|c| c == '\\\\' || c == '/')
+        .next()
+        .unwrap_or(trimmed);
+    file_part
+        .strip_suffix(".exe")
+        .or_else(|| file_part.strip_suffix(".EXE"))
+        .unwrap_or(file_part)
+        .to_ascii_lowercase()
+}
+
+/// Stuurt een nette WM_CLOSE-sluitvraag naar alle open vensters van een applicatie.
+pub fn close_app_gracefully(target_exe_or_stem: &str, fallback_hwnd: Option<HWND>) -> usize {
+    let expanded = expand_env_vars(target_exe_or_stem);
+    let target_stem = normalized_app_stem(&expanded);
+    let open = enumerate_all_open_windows();
+    let mut closed = 0usize;
+
+    unsafe {
+        for w in &open {
+            let matches_path =
+                !expanded.is_empty() && w.exe_path.eq_ignore_ascii_case(&expanded);
+            let matches_stem =
+                !target_stem.is_empty() && w.process_stem.eq_ignore_ascii_case(&target_stem);
+            if matches_path || matches_stem {
+                let _ = PostMessageW(w.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                closed += 1;
+            }
+        }
+        if closed == 0 {
+            if let Some(h) = fallback_hwnd {
+                if !h.0.is_null() && IsWindow(h).as_bool() {
+                    let _ = PostMessageW(h, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    closed += 1;
+                }
+            }
+        }
+    }
+    closed
+}
+
+/// Beëindigt alle gekoppelde processen van een applicatie geforceerd, met bescherming voor Windows-systeemprocessen.
+pub fn force_quit_app(target_exe_or_stem: &str, fallback_pid: Option<u32>) -> Result<usize, &'static str> {
+    let expanded = expand_env_vars(target_exe_or_stem);
+    if is_protected_system_process(&expanded) {
+        return Err("Systeemproces wordt beschermd tegen geforceerd afsluiten.");
+    }
+    let target_stem = normalized_app_stem(&expanded);
+    let my_pid = unsafe { GetCurrentProcessId() };
+    let mut pids: HashSet<u32> = HashSet::new();
+
+    for w in enumerate_all_open_windows() {
+        let matches_path = !expanded.is_empty() && w.exe_path.eq_ignore_ascii_case(&expanded);
+        let matches_stem =
+            !target_stem.is_empty() && w.process_stem.eq_ignore_ascii_case(&target_stem);
+        if (matches_path || matches_stem) && w.pid != 0 && w.pid != my_pid {
+            pids.insert(w.pid);
+        }
+    }
+    if let Some(pid) = fallback_pid {
+        if pid != 0 && pid != my_pid {
+            pids.insert(pid);
+        }
+    }
+
+    let mut terminated = 0usize;
+    unsafe {
+        for pid in pids {
+            // Dubbele veiligheidscontrole op de werkelijke image-naam van deze PID
+            if let Ok(q_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 1024];
+                let mut size = path_buf.len() as u32;
+                let got_name = QueryFullProcessImageNameW(
+                    q_handle,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut size,
+                )
+                .is_ok();
+                let _ = CloseHandle(q_handle);
+                if got_name && size > 0 {
+                    let img = String::from_utf16_lossy(&path_buf[..size as usize]);
+                    if is_protected_system_process(&img) {
+                        continue;
+                    }
+                }
+            }
+
+            if let Ok(term_handle) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+                if TerminateProcess(term_handle, 1).is_ok() {
+                    terminated += 1;
+                }
+                let _ = CloseHandle(term_handle);
+            }
+        }
+    }
+    Ok(terminated)
 }
 
 pub fn scan_installed_apps() -> Vec<AppCandidate> {

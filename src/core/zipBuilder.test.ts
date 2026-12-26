@@ -232,8 +232,8 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
     'MacDockNative.cs must include floating MacDockStartMenuWindow with Favorieten/Geïnstalleerd/Systeem tabs, Sluimerstand power option, and automatic shell-overlay ducking',
   );
   assert.ok(
-    nativeCs.content.includes('AssemblyVersion("0.4.0.0")') &&
-      nativeCs.content.includes('AssemblyInformationalVersion("0.4.0")') &&
+    nativeCs.content.includes('AssemblyVersion("0.5.0.0")') &&
+      nativeCs.content.includes('AssemblyInformationalVersion("0.5.0")') &&
       nativeCs.content.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
       nativeCs.content.includes('MacDock_ActivateExistingInstance_v1') &&
       nativeCs.content.includes('HOTKEY_ID_SPOTLIGHT') &&
@@ -247,8 +247,14 @@ test('buildZipArchive produces a valid ZIP readable by Python zipfile with zero-
       nativeCs.content.includes('class MacDockUpdateWindow') &&
       nativeCs.content.includes('CheckForUpdatesOnStartup') &&
       nativeCs.content.includes('DismissedUpdateVersion') &&
-      nativeCs.content.includes('--after-update'),
-    'MacDockNative.cs must include v0.4.0 metadata, single-instance guard, Spotlight, and SHA-256 verified in-app auto-updater with Liquid Glass update dialog',
+      nativeCs.content.includes('--after-update') &&
+      nativeCs.content.includes('StartMenuCategory.All') &&
+      nativeCs.content.includes('Cursors.IBeam') &&
+      nativeCs.content.includes('IsProtectedSystemProcess') &&
+      nativeCs.content.includes('CloseAppGracefully') &&
+      nativeCs.content.includes('ForceQuitApp') &&
+      nativeCs.content.includes('Geforceerd afsluiten'),
+    'MacDockNative.cs must include v0.5.0 metadata, Tahoe Liquid Glass Launchpad Startmenu, I-beam search cursor/focus, Dock Quit & guarded Force Quit, single-instance guard, Spotlight, and SHA-256 verified auto-updater',
   );
   assert.equal(
     nativeCs.content.includes('_iconExtractor.ExtractIcon(') ||
@@ -404,29 +410,41 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
   const manifestXml = rustFiles.find((f) => f.path === 'assets/app.manifest')!.content;
   const updaterRs = rustFiles.find((f) => f.path === 'src/updater.rs')!.content;
   assert.ok(
-    cargoToml.includes('version = "0.4.0"') &&
+    cargoToml.includes('version = "0.5.0"') &&
       cargoToml.includes('Win32_System_DataExchange') &&
       cargoToml.includes('Win32_System_Memory') &&
       cargoToml.includes('Win32_Networking_WinHttp') &&
-      manifestXml.includes('version="0.4.0.0"') &&
+      manifestXml.includes('version="0.5.0.0"') &&
       mainRs.includes('pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");') &&
       mainRs.includes('Local\\\\MacDock_SingleInstance_Mutex_v1') &&
       mainRs.includes('MacDock_ActivateExistingInstance_v1') &&
       mainRs.includes('--after-update') &&
       dockEngineRs.includes('evaluate_spotlight_expression') &&
       dockEngineRs.includes('score_spotlight_match') &&
+      dockEngineRs.includes('pub enum StartMenuCategory') &&
+      dockEngineRs.includes('is_protected_system_process') &&
       updaterRs.includes('sha256_hex') &&
       updaterRs.includes('is_allowed_github_url') &&
       updaterRs.includes('parse_sha256sums') &&
       updaterRs.includes('download_verify_and_stage_update') &&
       systemServicesRs.includes('enumerate_all_open_windows') &&
+      systemServicesRs.includes('close_app_gracefully') &&
+      systemServicesRs.includes('force_quit_app') &&
       shellLaunchRs.includes('copy_text_to_clipboard') &&
+      glassRs.includes('measure_text_width') &&
       d2dDock.includes('HOTKEY_SPOTLIGHT') &&
       d2dDock.includes('toggle_spotlight_window') &&
       d2dDock.includes('WM_APP_UPDATE_EVENT') &&
+      d2dDock.includes('WM_APP_REFRESH_RUNNING') &&
+      d2dDock.includes('Geforceerd afsluiten') &&
+      d2dContextMenu.includes('ContextMenuAction::QuitApp') &&
+      d2dContextMenu.includes('ContextMenuAction::ForceQuitApp') &&
       d2dPopovers.includes('MacDockSpotlightWindow') &&
-      d2dPopovers.includes('TahoeUpdateWindow'),
-    'Rust project must include v0.4.0 metadata, single-instance guard, Spotlight, and SHA-256 verified WinHTTP auto-updater with TahoeUpdateWindow',
+      d2dPopovers.includes('TahoeUpdateWindow') &&
+      d2dPopovers.includes('StartMenuCategory::All') &&
+      d2dPopovers.includes('IDC_IBEAM') &&
+      d2dPopovers.includes('TIMER_CARET_BLINK'),
+    'Rust project must include v0.5.0 metadata, Tahoe Liquid Glass Launchpad Startmenu, I-beam cursor & blinking caret, Dock Quit & guarded Force Quit, single-instance guard, Spotlight, and SHA-256 verified WinHTTP auto-updater',
   );
   assert.ok(
     d2dSettings.includes('TahoeSettingsWindow') &&
@@ -495,13 +513,27 @@ test('buildRustProjectFiles produces a valid pure Rust Raw Win32 + Direct2D Carg
         i += 1;
         continue;
       }
-      if (ch === '"') {
+      if (ch === '"' ) {
         i++;
         while (i < src.length && src[i] !== '"') {
           if (src[i] === '\\') i++;
           i++;
         }
         continue;
+      }
+      if (ch === "'") {
+        // Skip Rust char literals like 'a', '"', '\n', '\u{08}' (not lifetimes like 'static)
+        if (src[i + 1] === '\\') {
+          let j = i + 2;
+          while (j < src.length && src[j] !== "'" && src[j] !== '\n') j++;
+          if (src[j] === "'") {
+            i = j;
+            continue;
+          }
+        } else if (i + 2 < src.length && src[i + 2] === "'") {
+          i += 2;
+          continue;
+        }
       }
       if (ch === '{') braces++;
       else if (ch === '}') braces--;

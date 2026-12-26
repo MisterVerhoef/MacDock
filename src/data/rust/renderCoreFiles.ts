@@ -51,7 +51,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -255,6 +256,54 @@ pub unsafe fn make_text_format(
     let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
     let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     Ok(fmt)
+}
+
+pub unsafe fn make_wrapped_text_format(
+    dwrite: &IDWriteFactory,
+    size: f32,
+    weight_level: u8,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> Result<IDWriteTextFormat> {
+    let weight = match weight_level {
+        2 => DWRITE_FONT_WEIGHT_BOLD,
+        1 => DWRITE_FONT_WEIGHT_SEMI_BOLD,
+        _ => DWRITE_FONT_WEIGHT_NORMAL,
+    };
+    let fmt = dwrite.CreateTextFormat(
+        w!("Segoe UI Variable Text"),
+        None,
+        weight,
+        DWRITE_FONT_STYLE_NORMAL,
+        DWRITE_FONT_STRETCH_NORMAL,
+        size,
+        w!("nl-NL"),
+    )?;
+    let _ = fmt.SetTextAlignment(align);
+    let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    Ok(fmt)
+}
+
+pub unsafe fn measure_text_width(
+    dwrite: &IDWriteFactory,
+    fmt: &IDWriteTextFormat,
+    text: &str,
+    max_width: f32,
+    max_height: f32,
+) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    if let Ok(layout) =
+        dwrite.CreateTextLayout(&wide, fmt, max_width.max(1.0), max_height.max(1.0))
+    {
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut metrics).is_ok() {
+            return metrics.widthIncludingTrailingWhitespace;
+        }
+    }
+    (text.chars().count() as f32) * 7.2
 }
 
 pub unsafe fn draw_text_line(
@@ -1155,7 +1204,10 @@ pub unsafe fn draw_mini_dock_preview(
       path: 'src/render/d2d_dock.rs',
       language: 'rust',
       summary: 'Direct2D + DirectComposition macOS Tahoe Liquid Glass Dock (subpixel antialiased hoeken, zachte slagschaduw, chromatisch Fresnel-prisma, echte omhoog-poppende hover-magnificatie, drag-and-drop, Startmenu, App-kiezer & Instellingen)',
-      content: `use crate::dock_engine::{calculate_magnification_scale, compute_dock_position_px, cubic_ease_out};
+      content: `use crate::dock_engine::{
+    calculate_magnification_scale, compute_dock_position_px, cubic_ease_out,
+    is_protected_system_process,
+};
 use crate::render::d2d_context_menu::{ContextMenuAction, ContextMenuEntry, MenuIconKind};
 use crate::render::glass::{
     draw_gradient_tile, draw_liquid_glass_panel, draw_text_line, make_text_format, pt,
@@ -1166,7 +1218,8 @@ use crate::state::{
     check_for_updates_async, current_settings, drain_update_events, exit_macdock_cleanly,
     hide_dock_tooltip, is_context_menu_open, open_app_picker_window, open_context_menu,
     open_settings_window, pin_app_path, show_dock_tooltip, toggle_spotlight_window,
-    toggle_start_menu_window, update_settings, WM_APP_SETTINGS_CHANGED, WM_APP_UPDATE_EVENT,
+    toggle_start_menu_window, update_settings, WM_APP_REFRESH_RUNNING, WM_APP_SETTINGS_CHANGED,
+    WM_APP_UPDATE_EVENT,
 };
 use crate::win32::backdrop::{apply_window_backdrop, BackdropMode};
 use crate::win32::monitors::{enumerate_monitors, MonitorDescriptor};
@@ -1208,6 +1261,7 @@ const HOTKEY_SPOTLIGHT: i32 = 1003;
 const TIMER_TICK: usize = 1;
 const TIMER_REFRESH_STATE: usize = 2;
 const TIMER_STARTUP_UPDATE: usize = 3;
+const TIMER_REFRESH_QUICK: usize = 4;
 
 static STARTUP_UPDATE_SCHEDULED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -1228,9 +1282,12 @@ enum SlotKind {
         arguments: Option<String>,
         working_dir: Option<String>,
         running_hwnd: Option<HWND>,
+        running_pid: Option<u32>,
+        running_exe: Option<String>,
     },
     Running {
         hwnd: HWND,
+        pid: u32,
         name: String,
         exe_path: String,
     },
@@ -1498,14 +1555,13 @@ impl DockWindowState {
             if !stem.is_empty() {
                 pinned_stems.push(stem.clone());
             }
-            let running_hwnd = self
-                .running_windows
-                .iter()
-                .find(|w| {
-                    w.exe_path.eq_ignore_ascii_case(&item.target_path)
-                        || (!stem.is_empty() && w.process_stem.eq_ignore_ascii_case(&stem))
-                })
-                .map(|w| w.hwnd);
+            let matched_win = self.running_windows.iter().find(|w| {
+                w.exe_path.eq_ignore_ascii_case(&item.target_path)
+                    || (!stem.is_empty() && w.process_stem.eq_ignore_ascii_case(&stem))
+            });
+            let running_hwnd = matched_win.map(|w| w.hwnd);
+            let running_pid = matched_win.map(|w| w.pid);
+            let running_exe = matched_win.map(|w| w.exe_path.clone());
 
             let key = item.target_path.to_ascii_lowercase();
             self.ensure_icon_loaded(&key, &item.target_path);
@@ -1518,6 +1574,8 @@ impl DockWindowState {
                     arguments: item.arguments.clone(),
                     working_dir: item.working_directory.clone(),
                     running_hwnd,
+                    running_pid,
+                    running_exe,
                 },
                 label: item.display_name.clone(),
                 icon_key: Some(key),
@@ -1560,6 +1618,7 @@ impl DockWindowState {
                     slots.push(DockSlot {
                         kind: SlotKind::Running {
                             hwnd: rw.hwnd,
+                            pid: rw.pid,
                             name: label.clone(),
                             exe_path: rw.exe_path.clone(),
                         },
@@ -2373,9 +2432,49 @@ impl DockWindowState {
         if let Some(idx) = slot_idx {
             if let Some(slot) = self.slots.get(idx) {
                 match &slot.kind {
-                    SlotKind::Pinned { index, name, .. } => {
+                    SlotKind::Pinned {
+                        index,
+                        name,
+                        target,
+                        running_hwnd,
+                        running_pid,
+                        running_exe,
+                        ..
+                    } => {
                         header_title = name.clone();
-                        header_badge = "Vastgepind".to_string();
+                        header_badge = if running_hwnd.is_some() {
+                            "Actief".to_string()
+                        } else {
+                            "Vastgepind".to_string()
+                        };
+                        if let Some(rhwnd) = running_hwnd {
+                            let match_exe = running_exe
+                                .clone()
+                                .unwrap_or_else(|| target.clone());
+                            entries.push(ContextMenuEntry::Item {
+                                label: "Afsluiten".to_string(),
+                                shortcut: None,
+                                icon: MenuIconKind::CloseApp,
+                                destructive: false,
+                                action: ContextMenuAction::QuitApp {
+                                    target_exe: match_exe.clone(),
+                                    hwnd: Some(rhwnd.0 as isize),
+                                },
+                            });
+                            if !is_protected_system_process(&match_exe) {
+                                entries.push(ContextMenuEntry::Item {
+                                    label: "Geforceerd afsluiten".to_string(),
+                                    shortcut: None,
+                                    icon: MenuIconKind::ForceQuit,
+                                    destructive: true,
+                                    action: ContextMenuAction::ForceQuitApp {
+                                        target_exe: match_exe,
+                                        pid: *running_pid,
+                                    },
+                                });
+                            }
+                            entries.push(ContextMenuEntry::Separator);
+                        }
                         entries.push(ContextMenuEntry::Item {
                             label: "Verwijderen van Dock".to_string(),
                             shortcut: None,
@@ -2385,7 +2484,12 @@ impl DockWindowState {
                         });
                         entries.push(ContextMenuEntry::Separator);
                     }
-                    SlotKind::Running { name, exe_path, .. } => {
+                    SlotKind::Running {
+                        hwnd,
+                        pid,
+                        name,
+                        exe_path,
+                    } => {
                         header_title = name.clone();
                         header_badge = "Actief".to_string();
                         entries.push(ContextMenuEntry::Item {
@@ -2398,6 +2502,28 @@ impl DockWindowState {
                                 path: exe_path.clone(),
                             },
                         });
+                        entries.push(ContextMenuEntry::Item {
+                            label: "Afsluiten".to_string(),
+                            shortcut: None,
+                            icon: MenuIconKind::CloseApp,
+                            destructive: false,
+                            action: ContextMenuAction::QuitApp {
+                                target_exe: exe_path.clone(),
+                                hwnd: Some(hwnd.0 as isize),
+                            },
+                        });
+                        if !is_protected_system_process(exe_path) {
+                            entries.push(ContextMenuEntry::Item {
+                                label: "Geforceerd afsluiten".to_string(),
+                                shortcut: None,
+                                icon: MenuIconKind::ForceQuit,
+                                destructive: true,
+                                action: ContextMenuAction::ForceQuitApp {
+                                    target_exe: exe_path.clone(),
+                                    pid: Some(*pid),
+                                },
+                            });
+                        }
                         entries.push(ContextMenuEntry::Separator);
                     }
                     SlotKind::Search => {
@@ -2585,12 +2711,29 @@ unsafe extern "system" fn dock_wnd_proc(
             drain_update_events();
             LRESULT(0)
         }
+        WM_APP_REFRESH_RUNNING => {
+            if !ptr.is_null() {
+                let st = &mut *ptr;
+                st.running_windows = enumerate_running_windows();
+                st.recycle_bin = query_recycle_bin();
+                st.rebuild_slots_and_layout(false);
+                st.render();
+                let _ = SetTimer(hwnd, TIMER_REFRESH_QUICK, 380, None);
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if !ptr.is_null() {
                 let st = &mut *ptr;
                 if wparam.0 == TIMER_TICK {
                     st.tick();
                 } else if wparam.0 == TIMER_REFRESH_STATE {
+                    st.running_windows = enumerate_running_windows();
+                    st.recycle_bin = query_recycle_bin();
+                    st.rebuild_slots_and_layout(false);
+                    st.render();
+                } else if wparam.0 == TIMER_REFRESH_QUICK {
+                    let _ = KillTimer(hwnd, TIMER_REFRESH_QUICK);
                     st.running_windows = enumerate_running_windows();
                     st.recycle_bin = query_recycle_bin();
                     st.rebuild_slots_and_layout(false);
