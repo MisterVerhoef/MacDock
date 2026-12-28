@@ -1,0 +1,81 @@
+name: Build MacDock Blood (Experimental)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'src/data/blood/**'
+      - 'src/data/bloodTemplates.ts'
+      - 'scripts/export-windows-sources.ts'
+      - '.github/workflows/build-blood-experimental.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macdock-blood-experimental-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-blood-experimental:
+    name: Export, Verify & Package Pure Blood (Experimental)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Export Pure Blood sources
+        run: npx --yes tsx scripts/export-windows-sources.ts --target=blood --out=.ci-export
+
+      - name: Verify exported Blood manifest and safety files
+        run: |
+          test -f .ci-export/blood/package.blood
+          test -f .ci-export/blood/AGENTS.md
+          test -f .ci-export/blood/src/main.blood
+          test -f .ci-export/blood/src/dock_engine.blood
+          test -f .ci-export/blood/src/win32_ffi.blood
+          test -f .ci-export/blood/Herstel-Windows-Taakbalk.bat
+          grep -q 'allow_ffi = true' .ci-export/blood/package.blood
+
+      - name: Install clang, lld, and zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld curl zip
+
+      - name: Install official Blood toolchain (pre-alpha, best-effort)
+        id: install_blood
+        continue-on-error: true
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run Blood unit tests when CLI is available
+        if: steps.install_blood.outcome == 'success'
+        working-directory: .ci-export/blood
+        continue-on-error: true
+        run: |
+          if command -v blood >/dev/null 2>&1; then
+            blood --version
+            blood test
+          else
+            echo "Blood CLI niet beschikbaar in PATH; bronpakket wordt alsnog gebundeld."
+          fi
+
+      - name: Package MacDock-Blood-Windows11.zip
+        run: |
+          mkdir -p dist-blood
+          (cd .ci-export/blood && zip -r ../../dist-blood/MacDock-Blood-Windows11.zip .)
+
+      - name: Upload Blood Experimental Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDock-Blood-Windows11
+          path: dist-blood/MacDock-Blood-Windows11.zip

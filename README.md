@@ -6,7 +6,8 @@ This repository contains:
 1. **Interactive Web Configurator & Exporter** (`React` + `Vite` + `TypeScript`) — preview dock presets, customize appearance, simulate multi-monitor setups, and download ready-to-run Windows 11 packages.
 2. **Native C# Windows 11 Executable (`MacDock.exe`, v0.5.0)** — zero-SDK standalone `.NET Framework 4.8` WPF + Win32 implementation.
 3. **Pure Rust Windows 11 Executable (`MacDock-Rust.exe`, v0.5.0)** — native Raw Win32 + Direct2D + DirectComposition Tahoe Liquid Glass implementation with feature parity and shared settings compatibility.
-4. **Automated GitHub Actions Builds** — automatically compiles and publishes both `MacDock.exe` and `MacDock-Rust.exe` on every push.
+4. **Pure Blood Windows 11 Package (`MacDock-Blood-Windows11.zip`, v0.5.0 · Experimental)** — pure [Blood](https://github.com/anomalyco/blood) (`anomalyco/blood`) implementation separating 0-`unsafe` core logic and typed effects (`service`/`layer`/`needs`/`provide`) from capability-gated direct Win32 FFI (`allow_ffi = true`, `std.Unsafe`), built via an isolated GitHub Actions workflow (`.github/workflows/build-blood-experimental.yml`).
+5. **Automated GitHub Actions Builds** — compiles and publishes `MacDock.exe` and `MacDock-Rust.exe` on every push without being affected by experimental Blood pre-alpha toolchain changes.
 
 ---
 
@@ -75,7 +76,7 @@ npm run build
 ```bash
 npx --yes tsx scripts/export-windows-sources.ts --target=all --out=.ci-export
 ```
-This exports the generated C# project to `.ci-export/csharp` and the Rust Cargo crate to `.ci-export/rust`.
+This exports the generated C# project to `.ci-export/csharp`, the Rust Cargo crate to `.ci-export/rust`, and the experimental Pure Blood package to `.ci-export/blood` (or pass `--target=blood` individually).
 
 ---
 

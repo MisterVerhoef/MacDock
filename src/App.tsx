@@ -256,7 +256,7 @@ export default function App() {
     openOrToggleAppWindow({
       appIdentity: computeCanonicalIdentity('C:\\Dev\\MacDock\\MacDock.sln'),
       dockItemId: 'pin-winui',
-      title: 'Windows .exe Bouwpakket (.NET 8)',
+      title: 'Windows 11 Bouwpakket (C# · Rust · Blood)',
       iconId: 'winui',
       kind: 'winui-code',
       targetPath: 'C:\\Dev\\MacDock\\MacDock.sln',
@@ -663,13 +663,18 @@ export default function App() {
           {win.kind === 'winui-code' && (
             <WinUICodeWindow
               settings={settings}
-              onDownloadComplete={(fileName, fileCount) =>
+              onDownloadComplete={(fileName, fileCount) => {
+                const detail = fileName.includes('Blood')
+                  ? 'Pak de ZIP uit en draai blood test / blood build --release (experimenteel, of via aparte GitHub Actions workflow).'
+                  : fileName.includes('Rust')
+                    ? 'Pak de ZIP uit en draai cargo build --release op Windows 11 (of gebruik GitHub Actions).'
+                    : 'Pak de ZIP uit op Windows 11 en dubbelklik op Installeer-MacDock.bat (geen SDK nodig).';
                 pushToast({
                   tone: 'success',
                   title: `${fileName} gedownload (${fileCount} bestanden)`,
-                  detail: 'Pak de ZIP uit op Windows 11 en dubbelklik op Installeer-MacDock.bat (geen SDK nodig).',
-                })
-              }
+                  detail,
+                });
+              }}
             />
           )}
 

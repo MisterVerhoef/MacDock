@@ -3,8 +3,9 @@ import path from 'node:path';
 import { DEFAULT_SETTINGS } from '../src/data/seedData';
 import { buildWinUIProjectFiles } from '../src/data/winuiTemplates';
 import { buildRustProjectFiles } from '../src/data/rustTemplates';
+import { buildBloodProjectFiles } from '../src/data/bloodTemplates';
 
-type ExportTarget = 'csharp' | 'rust' | 'all';
+type ExportTarget = 'csharp' | 'rust' | 'blood' | 'all';
 
 interface ExportFile {
   path: string;
@@ -18,10 +19,12 @@ function parseArgs(argv: string[]): { target: ExportTarget; outDir: string } {
   for (const arg of argv) {
     if (arg.startsWith('--target=')) {
       const value = arg.slice('--target='.length).toLowerCase();
-      if (value === 'csharp' || value === 'rust' || value === 'all') {
+      if (value === 'csharp' || value === 'rust' || value === 'blood' || value === 'all') {
         target = value;
       } else {
-        throw new Error(`Unsupported --target value: ${value}. Expected csharp, rust, or all.`);
+        throw new Error(
+          `Unsupported --target value: ${value}. Expected csharp, rust, blood, or all.`,
+        );
       }
     } else if (arg.startsWith('--out=')) {
       const value = arg.slice('--out='.length).trim();
@@ -65,6 +68,12 @@ function main() {
     const rustFiles = buildRustProjectFiles(DEFAULT_SETTINGS);
     const count = writeFiles(path.join(resolvedOut, 'rust'), rustFiles);
     console.log(`Exported ${count} Rust Windows files to ${path.join(outDir, 'rust')}`);
+  }
+
+  if (target === 'blood' || target === 'all') {
+    const bloodFiles = buildBloodProjectFiles(DEFAULT_SETTINGS);
+    const count = writeFiles(path.join(resolvedOut, 'blood'), bloodFiles);
+    console.log(`Exported ${count} Blood Windows files to ${path.join(outDir, 'blood')}`);
   }
 }
 

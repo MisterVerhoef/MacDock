@@ -7,6 +7,7 @@ import path from 'node:path';
 import { buildZipArchive, crc32 } from './zipBuilder';
 import { buildWinUIProjectFiles } from '../data/winuiTemplates';
 import { buildRustProjectFiles } from '../data/rustTemplates';
+import { buildBloodProjectFiles } from '../data/bloodTemplates';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 
 test('crc32 matches standard IEEE 802.3 vector', () => {
@@ -659,8 +660,213 @@ test('GitHub Actions workflows and export script build C# and Rust .exe with Art
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'src', 'render', 'd2d_topbar.rs')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', 'Herstel-Windows-Taakbalk.bat')));
     assert.ok(fs.existsSync(path.join(tmpExportDir, 'rust', '.github', 'workflows', 'build-windows.yml')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'package.blood')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'AGENTS.md')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'src', 'main.blood')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'src', 'dock_engine.blood')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'src', 'win32_ffi.blood')));
+    assert.ok(fs.existsSync(path.join(tmpExportDir, 'blood', 'Herstel-Windows-Taakbalk.bat')));
   } finally {
     fs.rmSync(tmpExportDir, { recursive: true, force: true });
   }
 });
+
+test('buildBloodProjectFiles produces a valid Pure Blood Win32 FFI ZIP and isolated GitHub Actions workflow', () => {
+  const bloodFiles = buildBloodProjectFiles(DEFAULT_SETTINGS);
+  assert.ok(bloodFiles.length >= 10, 'Expected complete Pure Blood package with docs, manifest, modules, CI, and recovery script');
+
+  const requiredPaths = [
+    'README-BLOOD.md',
+    'AGENTS.md',
+    'package.blood',
+    'src/settings.blood',
+    'src/dock_engine.blood',
+    'src/services.blood',
+    'src/win32_ffi.blood',
+    'src/dock_shell.blood',
+    'src/main.blood',
+    '.github/workflows/build-blood.yml',
+    'Herstel-Windows-Taakbalk.bat',
+  ];
+  for (const p of requiredPaths) {
+    assert.ok(
+      bloodFiles.some((f) => f.path === p),
+      `Expected ${p} in Pure Blood project`,
+    );
+  }
+
+  const manifest = bloodFiles.find((f) => f.path === 'package.blood')!.content;
+  const dockEngine = bloodFiles.find((f) => f.path === 'src/dock_engine.blood')!.content;
+  const services = bloodFiles.find((f) => f.path === 'src/services.blood')!.content;
+  const settingsBlood = bloodFiles.find((f) => f.path === 'src/settings.blood')!.content;
+  const win32Ffi = bloodFiles.find((f) => f.path === 'src/win32_ffi.blood')!.content;
+  const dockShell = bloodFiles.find((f) => f.path === 'src/dock_shell.blood')!.content;
+  const mainBlood = bloodFiles.find((f) => f.path === 'src/main.blood')!.content;
+  const restoreBat = bloodFiles.find((f) => f.path === 'Herstel-Windows-Taakbalk.bat')!.content;
+
+  assert.ok(
+    manifest.includes('name = "macdock"') &&
+      manifest.includes('version = "0.5.0"') &&
+      manifest.includes('allow_ffi = true'),
+    'package.blood must declare macdock v0.5.0 and allow_ffi = true',
+  );
+
+  // Pure core modules must stay 0% std.Unsafe
+  for (const [name, content] of [
+    ['src/settings.blood', settingsBlood],
+    ['src/dock_engine.blood', dockEngine],
+    ['src/services.blood', services],
+  ]) {
+    assert.equal(
+      content.includes('std.Unsafe'),
+      false,
+      `${name} must remain 0% unsafe (no std.Unsafe capability)`,
+    );
+  }
+
+  assert.ok(
+    dockEngine.includes('compute_magnification_scale') &&
+      dockEngine.includes('compute_dock_frame') &&
+      dockEngine.includes('enum StartMenuCategory') &&
+      dockEngine.includes('score_spotlight_match') &&
+      dockEngine.includes('is_protected_system_process'),
+    'src/dock_engine.blood must include magnification, floating layout, Startmenu, Spotlight, and protected process guard',
+  );
+  assert.ok(
+    services.includes('pub service TaskbarControl') &&
+      services.includes('pub service ProcessControl') &&
+      services.includes('pub layer MockProcessLayer') &&
+      services.includes('provide MockProcessLayer'),
+    'src/services.blood must define Blood service contracts and mock layers for blood test',
+  );
+  assert.ok(
+    win32Ffi.includes('needs { std.Unsafe }') &&
+      win32Ffi.includes('extern "C" library "user32.dll"') &&
+      win32Ffi.includes('extern "C" library "dwmapi.dll"') &&
+      win32Ffi.includes('extern "C" library "shell32.dll"') &&
+      win32Ffi.includes('Shell_TrayWnd') &&
+      win32Ffi.includes('Shell_SecondaryTrayWnd') &&
+      win32Ffi.includes('SHAppBarMessage') &&
+      win32Ffi.includes('DwmSetWindowAttribute') &&
+      win32Ffi.includes('SetWindowCompositionAttribute') &&
+      win32Ffi.includes('RegisterHotKey') &&
+      win32Ffi.includes('is_protected_system_process') &&
+      win32Ffi.includes('Local\\\\MacDock_SingleInstance_Mutex_v1'),
+    'src/win32_ffi.blood must isolate direct Win32 FFI behind std.Unsafe with taskbar safety, DWM glass, AppBar, hotkeys, and single-instance mutex',
+  );
+  assert.ok(
+    dockShell.includes('defer {') &&
+      dockShell.includes('release_all_appbars') &&
+      dockShell.includes('handle_dock_quit_action') &&
+      mainBlood.includes('provide Win32TaskbarLayer'),
+    'src/dock_shell.blood and src/main.blood must guarantee defer cleanup and wire Win32 layers via provide',
+  );
+  assert.equal(
+    /taskkill\s+.*explorer\.exe/i.test(win32Ffi) || /taskkill\s+.*explorer\.exe/i.test(restoreBat),
+    false,
+    'Blood edition must NEVER kill explorer.exe',
+  );
+
+  // Verify brace/paren/bracket balance across every generated .blood file
+  for (const file of bloodFiles.filter((f) => f.path.endsWith('.blood'))) {
+    let braces = 0;
+    let parens = 0;
+    let brackets = 0;
+    const src = file.content;
+    for (let i = 0; i < src.length; i++) {
+      const ch = src[i];
+      if (ch === '/' && src[i + 1] === '/') {
+        while (i < src.length && src[i] !== '\n') i++;
+        continue;
+      }
+      if (ch === '"') {
+        i++;
+        while (i < src.length && src[i] !== '"') {
+          if (src[i] === '\\') i++;
+          i++;
+        }
+        continue;
+      }
+      if (ch === '{') braces++;
+      else if (ch === '}') braces--;
+      else if (ch === '(') parens++;
+      else if (ch === ')') parens--;
+      else if (ch === '[') brackets++;
+      else if (ch === ']') brackets--;
+    }
+    assert.deepEqual(
+      { file: file.path, braces, parens, brackets },
+      { file: file.path, braces: 0, parens: 0, brackets: 0 },
+      `Unbalanced delimiters in ${file.path}`,
+    );
+  }
+
+  // Verify valid ZIP readable by Python zipfile
+  const zipBytes = buildZipArchive(
+    bloodFiles.map((f) => ({ path: `MacDock-Blood-Windows11/${f.path}`, content: f.content })),
+  );
+  const tmpZip = path.join(os.tmpdir(), `macdock-blood-test-${Date.now()}.zip`);
+  fs.writeFileSync(tmpZip, zipBytes);
+  try {
+    const out = execFileSync(
+      'python3',
+      [
+        '-c',
+        `import zipfile, sys
+with zipfile.ZipFile(sys.argv[1], 'r') as z:
+    bad = z.testzip()
+    assert bad is None, f"Corrupt entry: {bad}"
+    print(len(z.namelist()))`,
+        tmpZip,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(Number(out.trim()), bloodFiles.length);
+  } finally {
+    fs.rmSync(tmpZip, { force: true });
+  }
+
+  // Verify separate repo-level GitHub Actions workflow exists and stays isolated from C#/Rust releases
+  const repoRoot = process.cwd();
+  const bloodWorkflowPath = path.join(
+    repoRoot,
+    '.github',
+    'workflows',
+    'build-blood-experimental.yml',
+  );
+  assert.ok(fs.existsSync(bloodWorkflowPath), 'Expected separate .github/workflows/build-blood-experimental.yml');
+  const bloodWorkflow = fs.readFileSync(bloodWorkflowPath, 'utf8');
+  assert.equal(bloodWorkflow.includes('\t'), false, 'Blood YAML workflow must not contain tab indentation');
+  for (const snippet of [
+    'workflow_dispatch:',
+    'scripts/export-windows-sources.ts --target=blood',
+    'anomalyco/blood/raw/HEAD/tools/install/install.sh',
+    'blood test',
+    'MacDock-Blood-Windows11.zip',
+    'actions/upload-artifact@v4',
+  ]) {
+    assert.ok(bloodWorkflow.includes(snippet), `Blood workflow missing required clause: ${snippet}`);
+  }
+  assert.equal(
+    bloodWorkflow.includes('make_latest: true'),
+    false,
+    'Experimental Blood workflow must remain isolated and not overwrite the latest C#/Rust release',
+  );
+
+  // Verify standalone --target=blood CLI export
+  const tmpBloodExport = path.join(os.tmpdir(), `macdock-blood-cli-${Date.now()}`);
+  try {
+    execFileSync(
+      'npx',
+      ['--yes', 'tsx', 'scripts/export-windows-sources.ts', '--target=blood', `--out=${tmpBloodExport}`],
+      { cwd: repoRoot, encoding: 'utf8' },
+    );
+    assert.ok(fs.existsSync(path.join(tmpBloodExport, 'blood', 'package.blood')));
+    assert.equal(fs.existsSync(path.join(tmpBloodExport, 'csharp')), false);
+    assert.equal(fs.existsSync(path.join(tmpBloodExport, 'rust')), false);
+  } finally {
+    fs.rmSync(tmpBloodExport, { recursive: true, force: true });
+  }
+});
+
 
